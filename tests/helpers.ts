@@ -1,4 +1,4 @@
-import { deflateSync } from 'node:zlib';
+import { crc32, deflateSync } from 'node:zlib';
 import { openDb, type Db } from '@/lib/db';
 import { AppError, type ErrorCode } from '@/lib/errors';
 import type { Plan } from '@/lib/plans';
@@ -15,24 +15,42 @@ export function testDb(): Db {
 export const NOW = Date.UTC(2027, 2, 10, 12);
 export const DAY = 86_400_000;
 
-function chunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length);
-  // CRC is not validated by the app (only magic bytes + IHDR), so zeros are fine for tests.
-  return Buffer.concat([len, Buffer.from(type, 'latin1'), data, Buffer.alloc(4)]);
+/** A PNG chunk with a real CRC (computed by Node's zlib, independently of the app's own implementation). */
+export function pngChunk(type: string, data: Buffer): Buffer {
+  const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  const frame = Buffer.alloc(8);
+  frame.writeUInt32BE(data.length, 0);
+  frame.writeUInt32BE(crc32(body), 4);
+  return Buffer.concat([frame.subarray(0, 4), body, frame.subarray(4)]);
 }
 
-/** A structurally valid PNG of the given dimensions. */
-export function makePng(width = 600, height = 180): Buffer {
+export const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * A real, decodable 8-bit RGBA PNG of the given dimensions: transparent, with a
+ * short opaque stroke unless `ink` is false (an untouched signature canvas).
+ */
+export function makePng(width = 600, height = 180, opts: { ink?: boolean } = {}): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr.set([8, 6, 0, 0, 0], 8);
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(Buffer.alloc(16))), chunk('IEND', Buffer.alloc(0))]);
+  const stride = width * 4 + 1;
+  const raw = Buffer.alloc(Math.max(0, stride * height));
+  if (opts.ink !== false) for (let x = 0; x < Math.min(width, 40); x++) raw.set([22, 32, 46, 255], Math.floor(height / 2) * stride + 1 + x * 4);
+  return Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+/** A minimal JPEG with a well-formed segment chain: SOI, JFIF header, frame header, EOI. */
+export function makeJpg(width = 320, height = 120): Buffer {
+  const sof = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, 0, 0, 0, 0, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+  sof.writeUInt16BE(height, 5);
+  sof.writeUInt16BE(width, 7);
+  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0', 'latin1'), sof, Buffer.from([0xff, 0xd9])]);
 }
 
 export const PNG = makePng();
-export const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 2)]);
+export const JPG = makeJpg();
 export const EXE = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 0)]);
 export const dataUrl = (bytes: Buffer, mime = 'image/png') => `data:${mime};base64,${bytes.toString('base64')}`;
 export const SIGNATURE = dataUrl(PNG);

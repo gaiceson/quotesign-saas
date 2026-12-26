@@ -17,7 +17,7 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
   const t = d.dash;
   const db = getDb();
   const stats = quoteStats(db, workspace.id);
-  const recent = listQuotes(db, workspace.id).slice(0, 6);
+  const recent = listQuotes(db, workspace.id, 'all', undefined, 6);
   const limit = limitsFor(workspace).activeQuotes;
   const accepted = CURRENCIES.filter((c) => stats.acceptedValue[c]).map((c) => formatMoney(stats.acceptedValue[c]!, c));
 

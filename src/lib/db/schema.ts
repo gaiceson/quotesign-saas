@@ -21,6 +21,8 @@ export const MIGRATIONS: string[] = [
     quote_seq INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   );
+  -- One subscription pays for exactly one workspace.
+  CREATE UNIQUE INDEX idx_workspaces_subscription ON workspaces(billing_subscription_id) WHERE billing_subscription_id IS NOT NULL;
 
   CREATE TABLE users (
     id TEXT PRIMARY KEY,
@@ -161,6 +163,10 @@ export const MIGRATIONS: string[] = [
     error TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     attempted_at INTEGER,
+    -- Set for emails about a quote: delivery is cancelled once the link or revision they describe is superseded.
+    quote_id TEXT,
+    token_version INTEGER,
+    quote_revision INTEGER,
     created_at INTEGER NOT NULL
   );
   `,

@@ -1,7 +1,7 @@
 import { getDb } from '@/lib/db';
 import { billingProvider } from '@/lib/env';
 import { readBodyCapped } from '@/lib/http';
-import { verifyCreemSignature } from '@/lib/billing/creem';
+import { creemWebhookSecret, verifyCreemSignature } from '@/lib/billing/creem';
 import { isCreemEvent, processBillingEvent } from '@/lib/billing/webhook';
 
 export const dynamic = 'force-dynamic';
@@ -12,7 +12,7 @@ export const dynamic = 'force-dynamic';
  * get a 2xx (even when ignored) so Creem does not retry them forever.
  */
 export async function POST(req: Request) {
-  const secret = process.env.CREEM_WEBHOOK_SECRET ?? '';
+  const secret = creemWebhookSecret();
   if (billingProvider() !== 'creem' || !secret) return Response.json({ error: 'billing_not_configured' }, { status: 503 });
 
   const body = await readBodyCapped(req, 1024 * 1024);

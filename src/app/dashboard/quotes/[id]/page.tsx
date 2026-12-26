@@ -83,9 +83,16 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
         <section className="card">
           <h2>{t.magicLink}</h2>
           {archived ? (
-            <p className="notice" data-testid="link-disabled">
-              {t.linkArchived}
-            </p>
+            <>
+              <p className="notice" data-testid="link-disabled">
+                {t.linkArchived}
+              </p>
+              {signature && (
+                <Link href={`/dashboard/quotes/${quote.id}/certificate`} className="btn btn-sm" data-testid="certificate-link">
+                  {t.certificate}
+                </Link>
+              )}
+            </>
           ) : quote.status === 'draft' ? (
             <>
               <p className="muted">{t.linkDraft}</p>
@@ -102,7 +109,7 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
                   {t.preview}
                 </Link>
                 {signature && (
-                  <Link href={`${path}/certificate`} className="btn btn-sm" data-testid="certificate-link">
+                  <Link href={`/dashboard/quotes/${quote.id}/certificate`} className="btn btn-sm" data-testid="certificate-link">
                     {t.certificate}
                   </Link>
                 )}

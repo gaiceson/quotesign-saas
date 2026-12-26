@@ -16,11 +16,11 @@ const errors: Record<ErrorCode, string> = {
   plan_required: 'This feature is not included in your current plan.',
   items_required: 'Add at least one line item.',
   too_many_items: 'A quote can have at most 100 items.',
-  quantity_invalid: 'Enter a quantity greater than zero (up to 3 decimal places).',
-  amount_invalid: 'Enter a valid, non-negative price for the selected currency.',
+  quantity_invalid: 'Enter a quantity greater than zero, with a dot for decimals (e.g. 1.5; up to 3 decimal places).',
+  amount_invalid: 'Enter a valid, non-negative price for the selected currency, with a dot for decimals (e.g. 1,234.50).',
   amount_too_large: 'That amount is too large.',
-  tax_invalid: 'Enter a tax rate between 0 and 100.',
-  discount_invalid: 'Enter a valid discount.',
+  tax_invalid: 'Enter a tax rate between 0 and 100, with a dot for decimals (e.g. 7.5).',
+  discount_invalid: 'Enter a valid discount, with a dot for decimals (e.g. 7.5 or 1,234.50).',
   currency_invalid: 'Choose a supported currency.',
   date_invalid: 'Enter a valid date.',
   date_past: 'The valid-until date cannot be in the past.',
@@ -38,7 +38,7 @@ const errors: Record<ErrorCode, string> = {
   billing_not_configured: 'Online payments are not configured yet. Please contact support.',
   billing_failed: 'We could not start the checkout. Please try again in a moment.',
   color_invalid: 'Enter a colour as a 6-digit hex code, e.g. #2563eb.',
-  logo_invalid: 'The logo must be a PNG or JPG no larger than 1 MB.',
+  logo_invalid: 'The logo must be a valid PNG or JPG, no larger than 1 MB and 2000 × 2000 pixels.',
   unknown: 'Something went wrong. Please try again.',
 };
 
@@ -80,6 +80,8 @@ export const en = {
     upgrade: 'Upgrade',
     language: 'Language',
     skipToContent: 'Skip to content',
+    mainNav: 'Main navigation',
+    legalNav: 'Legal',
   },
   nav: {
     features: 'Features',
@@ -205,6 +207,7 @@ export const en = {
     export: 'Export CSV',
     exportLocked: 'CSV export is available on the Pro and Business plans.',
     empty: 'No quotes match this filter.',
+    capped: 'Showing the 500 most recent quotes. Use a status filter or the CSV export to see the rest.',
     filterAll: 'All',
     filterArchived: 'Archived',
     number: 'No.',
@@ -307,6 +310,8 @@ export const en = {
     detail: 'Detail',
     ip: 'IP',
     empty: 'No activity yet.',
+    newer: '← Newer',
+    older: 'Older →',
     actorTypes: { user: 'Team', client: 'Client', system: 'System' },
   },
   billing: {
@@ -406,6 +411,12 @@ export const en = {
     verified: 'Integrity verified: the stored document matches this hash.',
     tampered: 'Warning: the stored document no longer matches the recorded hash.',
     footnote: 'The hash is the SHA-256 of the exact quote content, selected options and totals at the moment of signing.',
+  },
+  csv: {
+    quotes: ['Number', 'Title', 'Status', 'Client', 'Company', 'Email', 'Currency', 'Total', 'Tax %', 'Valid until', 'Views', 'First viewed (UTC)', 'Sent (UTC)', 'Accepted (UTC)', 'Created (UTC)', 'Archived'],
+    audit: ['Time (UTC)', 'Actor type', 'Actor', 'Action', 'Entity', 'Entity ID', 'Detail', 'IP'],
+    unauthorized: 'Please log in to download this export.',
+    upgradeRequired: 'This export is not included in your current plan.',
   },
   legal: {
     lastUpdated: 'Last updated',

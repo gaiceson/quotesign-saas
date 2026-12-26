@@ -33,7 +33,7 @@ export default async function DashboardLayout({ children }: { children: ReactNod
             </span>
           </div>
         </div>
-        <nav aria-label="Dashboard">
+        <nav aria-label={d.common.mainNav}>
           {links.map(([href, label]) => (
             <Link key={href} href={href}>
               {label}

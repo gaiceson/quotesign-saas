@@ -21,6 +21,8 @@ import {
   toFormValues,
   updateQuote,
 } from '@/lib/services/quotes';
+import { requestRevision } from '@/lib/services/portal';
+import { renameWorkspace } from '@/lib/services/branding';
 import { ADDONS, NOW, DAY, accept, count, detailOf, expectCode, makeScenario, makeTenant, outbox, quoteInput, reload, setPlan, testDb } from '../helpers';
 
 let db: Db;
@@ -281,13 +283,75 @@ describe('editing and sending', () => {
     expect(detailOf(db, s).items).toHaveLength(4);
   });
 
-  it('re-sends the email, rate-limited per quote', async () => {
+  it('does not let a downgraded workspace issue a draft that still contains add-ons', async () => {
+    const s = await makeScenario(db, { plan: 'business', send: false });
+    setPlan(db, s.workspace.id, 'pro');
+    const downgraded = reload(db, s);
+    await expectCode(() => sendQuote(db, downgraded.workspace, s.actor, s.quoteId, NOW), 'plan_required');
+    expect(detailOf(db, s).quote).toMatchObject({ status: 'draft', sent_at: null });
+    // Removing the add-ons makes it sendable again.
+    updateQuote(db, downgraded.workspace, s.actor, s.quoteId, quoteInput(), { send: true, now: NOW });
+    expect(detailOf(db, s).quote.status).toBe('sent');
+  });
+
+  it('lets a quote that was issued with add-ons be re-sent after a downgrade', async () => {
+    const s = await makeScenario(db, { plan: 'business' });
+    requestRevision(db, { token: s.token, comment: 'Please extend the deadline', ip: '198.51.100.24', now: NOW });
+    setPlan(db, s.workspace.id, 'free');
+    sendQuote(db, reload(db, s).workspace, s.actor, s.quoteId, NOW);
+    expect(detailOf(db, s).quote.status).toBe('sent');
+  });
+
+  it('re-sends the email within one per-quote allowance that includes the first send', async () => {
     const s = await makeScenario(db);
-    const [limit] = LIMITS.emailResend;
-    for (let i = 0; i < limit; i++) resendQuoteEmail(db, s.workspace, s.actor, s.quoteId, NOW);
+    const [limit] = LIMITS.quoteEmail;
+    for (let i = 1; i < limit; i++) resendQuoteEmail(db, s.workspace, s.actor, s.quoteId, NOW);
     await expectCode(() => resendQuoteEmail(db, s.workspace, s.actor, s.quoteId, NOW), 'rate_limited');
-    expect(outbox(db, 'quote_sent')).toHaveLength(1 + limit);
-    expect(count(db, 'audit_logs', `action = 'quote.email_sent'`)).toBe(limit);
+    expect(outbox(db, 'quote_sent')).toHaveLength(limit);
+    expect(count(db, 'audit_logs', `action = 'quote.email_sent'`)).toBe(limit - 1);
+  });
+
+  it('applies the same email allowance to Save & send, and keeps the quote unchanged when it is exhausted', async () => {
+    const s = await makeScenario(db);
+    const [limit, windowSec] = LIMITS.quoteEmail;
+    for (let i = 1; i < limit; i++) updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ title: `Offer ${i}` }), { send: true, now: NOW });
+    await expectCode(() => updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ title: 'One too many' }), { send: true, now: NOW }), 'rate_limited');
+    expect(outbox(db, 'quote_sent')).toHaveLength(limit);
+    expect(detailOf(db, s).quote).toMatchObject({ title: `Offer ${limit - 1}`, revision: limit });
+    // Saving without sending is never blocked, and the allowance comes back with the next window.
+    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ title: 'Saved only' }), { now: NOW });
+    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ title: 'Next hour' }), { send: true, now: NOW + windowSec * 1000 });
+    expect(outbox(db, 'quote_sent')).toHaveLength(limit + 1);
+  });
+
+  it('does not email-limit quotes that have no client address', async () => {
+    const s = await makeScenario(db, { input: { clientEmail: '' } });
+    for (let i = 0; i < LIMITS.quoteEmail[0] + 2; i++) updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientEmail: '', title: `Offer ${i}` }), { send: true, now: NOW });
+    expect(detailOf(db, s).quote.status).toBe('sent');
+  });
+
+  it('issues a new link when an already-sent quote is re-addressed to another client', async () => {
+    const s = await makeScenario(db);
+    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientName: 'Blake Roe', clientCompany: 'Other Co', clientEmail: 'blake@other.example' }), { send: true, now: NOW });
+    // The first client's link must neither show nor sign the second client's quote.
+    expect(resolveQuote(db, s.token)).toBeNull();
+    await expectCode(() => accept(db, s), 'link_invalid');
+    const d = detailOf(db, s);
+    expect(d.quote).toMatchObject({ token_version: 2, client_name: 'Blake Roe', status: 'sent' });
+    const fresh = quoteLink(db, d.quote);
+    expect(outbox(db, 'quote_sent').at(-1)).toMatchObject({ to_email: 'blake@other.example' });
+    expect(outbox(db, 'quote_sent').at(-1)!.body).toContain(fresh);
+    expect(resolveQuote(db, fresh.split('/q/')[1]!)?.quote.client_name).toBe('Blake Roe');
+    expect(listEntityAudit(db, s.workspace.id, s.quoteId).map((a) => a.action)).toContain('quote.link_regenerated');
+  });
+
+  it('keeps the link when only the content changes, and for drafts', async () => {
+    const s = await makeScenario(db);
+    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ title: 'New title', taxRate: '5' }), { now: NOW });
+    expect(resolveQuote(db, s.token)?.quote.title).toBe('New title');
+    const draft = await makeScenario(db, { send: false });
+    updateQuote(db, draft.workspace, draft.actor, draft.quoteId, quoteInput({ clientName: 'Someone Else' }), { now: NOW });
+    expect(detailOf(db, draft).quote.token_version).toBe(1);
   });
 
   it('refuses to re-send drafts and quotes without a client email', async () => {
@@ -438,6 +502,30 @@ describe('listing, stats and CSV', () => {
     expect(stats).toMatchObject({ active: 3, awaiting: 1, acceptedValue: { KRW: 2_000_000 }, winRate: 33 });
   });
 
+  it('never drops a live quote behind a pile of archived ones', async () => {
+    const t = await makeTenant(db, { plan: 'business' });
+    const old = createQuote(db, t.workspace, t.actor, quoteInput({ title: 'Still open' }), { send: true, now: NOW - DAY });
+    const insert = db.prepare(`INSERT INTO quotes (id, workspace_id, number, title, client_name, currency, status, archived_at, created_at, updated_at) VALUES (?, ?, ?, 'Old', 'X', 'USD', 'sent', ?, ?, ?)`);
+    db.transaction(() => {
+      for (let i = 0; i < 2100; i++) insert.run(`archived-${String(i).padStart(13, '0')}`, t.workspace.id, `A-${i}`, NOW, NOW, NOW);
+    })();
+    expect(listQuotes(db, t.workspace.id, 'all', TODAY).map((q) => q.id)).toEqual([old]);
+    expect(listQuotes(db, t.workspace.id, 'sent', TODAY, 500).map((q) => q.id)).toEqual([old]);
+    expect(quoteStats(db, t.workspace.id, TODAY)).toMatchObject({ active: 1, awaiting: 1 });
+    // The export contains every row, the page view only as many as it asked for.
+    expect(listQuotes(db, t.workspace.id, 'archived', TODAY)).toHaveLength(2100);
+    expect(listQuotes(db, t.workspace.id, 'archived', TODAY, 500)).toHaveLength(500);
+    expect(quotesCsvRows([...listQuotes(db, t.workspace.id, 'all', TODAY), ...listQuotes(db, t.workspace.id, 'archived', TODAY)]).rows).toHaveLength(2101);
+  });
+
+  it('translates only the CSV headings', async () => {
+    const { s } = await pipeline();
+    const rows = listQuotes(db, s.workspace.id, 'all', TODAY);
+    const korean = quotesCsvRows(rows, ['견적번호', '제목']);
+    expect(korean.header).toEqual(['견적번호', '제목']);
+    expect(korean.rows).toEqual(quotesCsvRows(rows).rows);
+  });
+
   it('has no win rate before anything is sent', async () => {
     const t = await makeTenant(db);
     createQuote(db, t.workspace, t.actor, quoteInput(), { now: NOW });
@@ -456,6 +544,32 @@ describe('listing, stats and CSV', () => {
     expect(byNumber['Q-0004']![2]).toBe('accepted');
     expect(byNumber['Q-0003']![2]).toBe('expired');
     expect(byNumber['Q-0001']![12]).toBe(new Date(NOW).toISOString());
+  });
+});
+
+describe('seller identity', () => {
+  it('bumps the revision of quotes out for signature when the workspace is renamed', async () => {
+    const s = await makeScenario(db);
+    const draft = createQuote(db, s.workspace, s.actor, quoteInput(), { now: NOW });
+    renameWorkspace(db, s.workspace.id, 'Renamed Studio', NOW + 1000);
+    expect(detailOf(db, s).quote.revision).toBe(2);
+    expect(getQuote(db, s.workspace.id, draft)!.revision).toBe(1);
+    // A client who still has the old name on screen is asked to review again…
+    await expectCode(() => accept(db, s, { revision: 1 }), 'quote_changed');
+    // …and what they then sign names the seller they were shown.
+    accept(db, s, { revision: 2 });
+    expect(JSON.parse(detailOf(db, s).signature!.snapshot).seller.name).toBe('Renamed Studio');
+  });
+
+  it('leaves quotes alone when the name does not change, and never touches accepted ones', async () => {
+    const s = await makeScenario(db);
+    renameWorkspace(db, s.workspace.id, s.workspace.name, NOW);
+    expect(detailOf(db, s).quote.revision).toBe(1);
+    accept(db, s);
+    const before = detailOf(db, s).signature!;
+    renameWorkspace(db, s.workspace.id, 'Another Name', NOW);
+    expect(detailOf(db, s).quote.revision).toBe(1);
+    expect(detailOf(db, s).signature).toEqual(before);
   });
 });
 

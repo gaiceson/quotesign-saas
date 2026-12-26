@@ -20,6 +20,19 @@ export function normalizeOrigin(raw: string | undefined | null): string | null {
   }
 }
 
+/** `.env.example` ships `replace-with-…` placeholders. A value left that way is public knowledge, not a secret. */
+export function isPlaceholder(value: string | undefined | null): boolean {
+  return /^\s*replace-with-/i.test(value ?? '');
+}
+
+/** A configured secret or id, or '' when it is missing or still the `.env.example` placeholder. */
+export function secretEnv(name: string, env: Env = process.env): string {
+  const value = env[name]?.trim() ?? '';
+  return isPlaceholder(value) ? '' : value;
+}
+
+const PLACEHOLDER_CHECKED = ['APP_SECRET', 'CREEM_API_KEY', 'CREEM_WEBHOOK_SECRET', 'CREEM_PRODUCT_PRO', 'CREEM_PRODUCT_BUSINESS', 'CRON_SECRET', 'RESEND_API_KEY'] as const;
+
 export function getAppUrl(env: Env = process.env): string {
   return normalizeOrigin(env.APP_URL) ?? DEV_URL;
 }
@@ -39,9 +52,16 @@ export function billingProvider(env: Env = process.env): 'creem' | null {
 }
 
 /** Returns human-readable warnings for missing/unsafe configuration. Never throws. */
-export function validateEnv(env: Env = process.env): string[] {
+export function validateEnv(rawEnv: Env = process.env): string[] {
   const w: string[] = [];
-  const prod = isProduction(env);
+  const prod = isProduction(rawEnv);
+  // Placeholders copied from .env.example are never used: the rest of the checks see them as unset.
+  const env: Env = { ...rawEnv };
+  for (const name of PLACEHOLDER_CHECKED) {
+    if (!isPlaceholder(env[name])) continue;
+    w.push(`${name} still has its .env.example placeholder value; it is ignored and treated as not set.`);
+    delete env[name];
+  }
 
   const origin = normalizeOrigin(env.APP_URL);
   if (!env.APP_URL?.trim()) w.push(`APP_URL is not set; falling back to ${DEV_URL}. Client quote links and checkout redirects will be wrong in production.`);
@@ -71,12 +91,12 @@ export function validateEnv(env: Env = process.env): string[] {
   if (!provider) w.push('BILLING_PROVIDER is not set; upgrades are disabled and every workspace stays on Free.');
   else if (provider !== 'creem') w.push(`BILLING_PROVIDER "${provider}" is not supported (expected "creem"); upgrades are disabled.`);
   else {
-    if (!env.CREEM_API_KEY) w.push('CREEM_API_KEY is not set; checkout cannot be created.');
+    if (!env.CREEM_API_KEY) w.push('CREEM_API_KEY is not set; upgrades are disabled.');
     else if (prod && env.CREEM_API_KEY.startsWith('creem_test_')) w.push('CREEM_API_KEY is a test-mode key in production; no real payments will be collected.');
-    if (!env.CREEM_WEBHOOK_SECRET) w.push('CREEM_WEBHOOK_SECRET is not set; /api/webhooks/billing will reject every webhook and paid plans will never activate.');
-    if (!env.CREEM_PRODUCT_PRO) w.push('CREEM_PRODUCT_PRO is not set; the Pro plan cannot be purchased or activated.');
-    if (!env.CREEM_PRODUCT_BUSINESS) w.push('CREEM_PRODUCT_BUSINESS is not set; the Business plan cannot be purchased or activated.');
-    if (env.CREEM_PRODUCT_PRO && env.CREEM_PRODUCT_PRO === env.CREEM_PRODUCT_BUSINESS) w.push('CREEM_PRODUCT_PRO and CREEM_PRODUCT_BUSINESS are identical; plans cannot be told apart.');
+    if (!env.CREEM_WEBHOOK_SECRET) w.push('CREEM_WEBHOOK_SECRET is not set; /api/webhooks/billing rejects every webhook, so upgrades are disabled.');
+    if (!env.CREEM_PRODUCT_PRO) w.push('CREEM_PRODUCT_PRO is not set; upgrades are disabled.');
+    if (!env.CREEM_PRODUCT_BUSINESS) w.push('CREEM_PRODUCT_BUSINESS is not set; upgrades are disabled.');
+    if (env.CREEM_PRODUCT_PRO && env.CREEM_PRODUCT_PRO === env.CREEM_PRODUCT_BUSINESS) w.push('CREEM_PRODUCT_PRO and CREEM_PRODUCT_BUSINESS are identical; plans cannot be told apart, so upgrades are disabled.');
     if (!env.BILLING_PORTAL_URL) w.push('BILLING_PORTAL_URL is not set; customers will not see a "Manage subscription" link.');
     else if (!normalizeOrigin(env.BILLING_PORTAL_URL)) w.push('BILLING_PORTAL_URL is not a valid URL.');
   }

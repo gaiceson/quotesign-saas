@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { allowSignup, billingProvider, getAppUrl, normalizeOrigin, validateEnv } from '@/lib/env';
+import { allowSignup, billingProvider, getAppUrl, normalizeOrigin, validateEnv, isPlaceholder, secretEnv } from '@/lib/env';
 
 const GOOD = {
   NODE_ENV: 'production',
@@ -91,6 +91,45 @@ describe('validateEnv', () => {
 
   it.each(['CREEM_API_KEY', 'CREEM_WEBHOOK_SECRET', 'CREEM_PRODUCT_PRO', 'CREEM_PRODUCT_BUSINESS', 'BILLING_PORTAL_URL'])('warns when %s is missing for creem billing', (key) => {
     expect(validateEnv({ ...GOOD, [key]: undefined }).join('\n')).toContain(key);
+  });
+
+  it('ignores values left at their .env.example placeholder and says so', () => {
+    const example = {
+      ...GOOD,
+      APP_SECRET: 'replace-with-a-long-random-string-of-48-chars-or-more',
+      CREEM_API_KEY: 'replace-with-your-creem-api-key',
+      CREEM_WEBHOOK_SECRET: 'replace-with-your-creem-webhook-secret',
+      CREEM_PRODUCT_PRO: 'replace-with-your-creem-pro-product-id',
+      CREEM_PRODUCT_BUSINESS: 'replace-with-your-creem-business-product-id',
+      CRON_SECRET: 'replace-with-a-random-cron-secret',
+    };
+    const w = validateEnv(example);
+    for (const name of ['APP_SECRET', 'CREEM_API_KEY', 'CREEM_WEBHOOK_SECRET', 'CREEM_PRODUCT_PRO', 'CREEM_PRODUCT_BUSINESS', 'CRON_SECRET']) {
+      expect(w).toContain(`${name} still has its .env.example placeholder value; it is ignored and treated as not set.`);
+      expect(secretEnv(name, example)).toBe('');
+    }
+    const text = w.join('\n');
+    expect(text).toMatch(/APP_SECRET is not set/);
+    expect(text).toMatch(/CREEM_WEBHOOK_SECRET is not set; .*rejects every webhook/);
+    expect(text).toMatch(/CRON_SECRET is not set/);
+    // Identical placeholders are reported as missing, not as "identical products".
+    expect(text).not.toMatch(/identical/);
+  });
+
+  it.each([
+    ['replace-with-your-creem-api-key', true],
+    ['  Replace-With-anything', true],
+    ['creem_live_abc', false],
+    ['please-replace-with-x', false],
+    ['', false],
+    [undefined, false],
+  ])('isPlaceholder(%j) is %s', (value, expected) => {
+    expect(isPlaceholder(value)).toBe(expected);
+  });
+
+  it('reads a real secret trimmed', () => {
+    expect(secretEnv('CRON_SECRET', { CRON_SECRET: '  a-real-cron-secret  ' })).toBe('a-real-cron-secret');
+    expect(secretEnv('CRON_SECRET', {})).toBe('');
   });
 
   it('warns about a test-mode Creem key in production', () => {

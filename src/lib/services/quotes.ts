@@ -205,18 +205,24 @@ export interface QuoteListRow extends QuoteRow {
   total: number;
 }
 
-/** Quotes of one workspace, newest first. `all` hides archived quotes; `archived` shows only those. */
-export function listQuotes(db: Db, workspaceId: string, filter: QuoteFilter = 'all', today: string = todayIso()): QuoteListRow[] {
-  const quotes = db.prepare('SELECT * FROM quotes WHERE workspace_id = ? ORDER BY created_at DESC, number DESC LIMIT 2000').all(workspaceId) as QuoteRow[];
-  const itemsByQuote = new Map<string, QuoteItemRow[]>();
-  for (const item of db.prepare('SELECT * FROM quote_items WHERE workspace_id = ? ORDER BY sort').all(workspaceId) as QuoteItemRow[]) {
-    const list = itemsByQuote.get(item.quote_id);
-    if (list) list.push(item);
-    else itemsByQuote.set(item.quote_id, [item]);
-  }
-  return quotes
-    .map((q): QuoteListRow => ({ ...q, display: displayStatus(q, today), total: quoteTotals(q, itemsByQuote.get(q.id) ?? []).total }))
-    .filter((q) => (filter === 'archived' ? q.archived_at !== null : q.archived_at === null && (filter === 'all' || q.display === filter)));
+/**
+ * Quotes of one workspace, newest first. `all` hides archived quotes; `archived`
+ * shows only those. Archived-or-not is decided in SQL and the status filter is
+ * applied before `limit`, so a pile of archived or accepted quotes can never
+ * push a live one out of the result. Without `limit` every match is returned
+ * (statistics and CSV export must be complete).
+ */
+export function listQuotes(db: Db, workspaceId: string, filter: QuoteFilter = 'all', today: string = todayIso(), limit?: number): QuoteListRow[] {
+  const archived = filter === 'archived';
+  const quotes = db
+    .prepare(`SELECT * FROM quotes WHERE workspace_id = ? AND archived_at IS ${archived ? 'NOT NULL' : 'NULL'} ORDER BY created_at DESC, number DESC`)
+    .all(workspaceId) as QuoteRow[];
+  const matching = quotes
+    .map((q) => ({ q, display: displayStatus(q, today) }))
+    .filter(({ display }) => archived || filter === 'all' || display === filter)
+    .slice(0, limit);
+  const items = db.prepare('SELECT * FROM quote_items WHERE quote_id = ? ORDER BY sort');
+  return matching.map(({ q, display }): QuoteListRow => ({ ...q, display, total: quoteTotals(q, items.all(q.id) as QuoteItemRow[]).total }));
 }
 
 export interface QuoteStats {
@@ -248,11 +254,14 @@ export function quoteStats(db: Db, workspaceId: string, today: string = todayIso
   };
 }
 
-/** Rows for the CSV export (Pro and Business). */
-export function quotesCsvRows(rows: readonly QuoteListRow[]): { header: string[]; rows: unknown[][] } {
+/** Column headings of the quotes CSV; the i18n dictionaries translate them in this order. */
+export const QUOTES_CSV_HEADER = ['Number', 'Title', 'Status', 'Client', 'Company', 'Email', 'Currency', 'Total', 'Tax %', 'Valid until', 'Views', 'First viewed (UTC)', 'Sent (UTC)', 'Accepted (UTC)', 'Created (UTC)', 'Archived'];
+
+/** Rows for the CSV export (Pro and Business). Values stay language-neutral; only `header` is translated. */
+export function quotesCsvRows(rows: readonly QuoteListRow[], header: readonly string[] = QUOTES_CSV_HEADER): { header: string[]; rows: unknown[][] } {
   const iso = (ms: number | null) => (ms === null ? '' : new Date(ms).toISOString());
   return {
-    header: ['Number', 'Title', 'Status', 'Client', 'Company', 'Email', 'Currency', 'Total', 'Tax %', 'Valid until', 'Views', 'First viewed (UTC)', 'Sent (UTC)', 'Accepted (UTC)', 'Created (UTC)', 'Archived'],
+    header: [...header],
     rows: rows.map((q) => [
       q.number,
       q.title,
@@ -296,6 +305,7 @@ function emailQuote(db: Db, workspace: WorkspaceRow, quote: QuoteRow): void {
       validUntil: quote.valid_until,
       link: quoteLink(db, quote),
     },
+    quote: { id: quote.id, tokenVersion: quote.token_version, revision: quote.revision },
   });
 }
 
@@ -304,7 +314,11 @@ function dispatch(db: Db, workspace: WorkspaceRow, actor: Actor, quoteId: string
   db.prepare(`UPDATE quotes SET status = 'sent', sent_at = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`).run(now, now, quoteId, workspace.id);
   const quote = mustGet(db, workspace.id, quoteId);
   logAudit(db, { workspaceId: workspace.id, actor, action: 'quote.sent', entityType: 'quote', entityId: quote.id, detail: `${quote.number} → ${quote.client_email || quote.client_name}`, now });
-  if (quote.client_email) emailQuote(db, workspace, quote);
+  if (quote.client_email) {
+    // Same allowance as "Email link again": saving & sending repeatedly must not mail-bomb the client either.
+    if (!hit(db, 'quoteEmail', quote.id, now).ok) throw new AppError('rate_limited');
+    emailQuote(db, workspace, quote);
+  }
 }
 
 function insertQuote(db: Db, workspace: WorkspaceRow, actor: Actor, n: NormalizedQuote, now: number): QuoteRow {
@@ -354,7 +368,9 @@ export function createQuote(db: Db, workspace: WorkspaceRow, actor: Actor, input
 /**
  * Replaces a quote's content. Every edit bumps `revision`, so a client who
  * still has the previous version open cannot sign content they did not see.
- * Accepted quotes are immutable.
+ * Changing who an already-sent quote is addressed to also replaces its magic
+ * link, so the previous recipient can neither read nor sign the new client's
+ * quote. Accepted quotes are immutable.
  */
 export function updateQuote(db: Db, workspace: WorkspaceRow, actor: Actor, quoteId: string, input: QuoteInput, opts: { send?: boolean; now?: number } = {}): void {
   const now = opts.now ?? Date.now();
@@ -370,6 +386,11 @@ export function updateQuote(db: Db, workspace: WorkspaceRow, actor: Actor, quote
     db.prepare('DELETE FROM quote_items WHERE quote_id = ?').run(quote.id);
     insertItems(db, quote.id, workspace.id, n.items);
     logAudit(db, { workspaceId: workspace.id, actor, action: 'quote.updated', entityType: 'quote', entityId: quote.id, detail: `${quote.number} · revision ${quote.revision + 1}`, now });
+    const recipientChanged = n.client_name !== quote.client_name || n.client_company !== quote.client_company || n.client_email !== quote.client_email;
+    if (recipientChanged && quote.status !== 'draft') {
+      db.prepare('UPDATE quotes SET token_version = token_version + 1 WHERE id = ? AND workspace_id = ?').run(quote.id, workspace.id);
+      logAudit(db, { workspaceId: workspace.id, actor, action: 'quote.link_regenerated', entityType: 'quote', entityId: quote.id, detail: `${quote.number} · client changed`, now });
+    }
     if (opts.send) dispatch(db, workspace, actor, quote.id, now);
   }).immediate();
 }
@@ -380,6 +401,9 @@ export function sendQuote(db: Db, workspace: WorkspaceRow, actor: Actor, quoteId
     const quote = mustGet(db, workspace.id, quoteId);
     if ((quote.status !== 'draft' && quote.status !== 'revision_requested') || quote.archived_at !== null) throw new AppError('invalid_state');
     if (isPastDate(quote.valid_until, todayIso(now))) throw new AppError('date_past');
+    // Add-ons are a Business feature when a quote is first issued. Quotes that already went out keep theirs.
+    const hasAddons = Boolean(db.prepare(`SELECT 1 FROM quote_items WHERE quote_id = ? AND kind = 'addon' LIMIT 1`).get(quote.id));
+    if (quote.sent_at === null && hasAddons && !limitsFor(workspace, now).addons) throw new AppError('plan_required');
     dispatch(db, workspace, actor, quote.id, now);
   }).immediate();
 }
@@ -390,7 +414,7 @@ export function resendQuoteEmail(db: Db, workspace: WorkspaceRow, actor: Actor, 
     const quote = mustGet(db, workspace.id, quoteId);
     if ((quote.status !== 'sent' && quote.status !== 'viewed') || quote.archived_at !== null) throw new AppError('invalid_state');
     if (!quote.client_email) throw new AppError('email_required');
-    if (!hit(db, 'emailResend', quote.id, now).ok) throw new AppError('rate_limited');
+    if (!hit(db, 'quoteEmail', quote.id, now).ok) throw new AppError('rate_limited');
     emailQuote(db, workspace, quote);
     logAudit(db, { workspaceId: workspace.id, actor, action: 'quote.email_sent', entityType: 'quote', entityId: quote.id, detail: `${quote.number} → ${quote.client_email}`, now });
   }).immediate();

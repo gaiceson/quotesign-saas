@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { AppError } from '../errors';
-import { billingProvider, getAppUrl } from '../env';
+import { billingProvider, getAppUrl, secretEnv } from '../env';
 
 type Env = Record<string, string | undefined>;
 export type PaidPlan = 'pro' | 'business';
@@ -19,14 +19,17 @@ export function verifyCreemSignature(rawBody: string, signature: string | null |
 
 /** Maps a paid plan to its Creem product id (CREEM_PRODUCT_PRO / CREEM_PRODUCT_BUSINESS). */
 export function productForPlan(plan: PaidPlan, env: Env = process.env): string | null {
-  return (plan === 'pro' ? env.CREEM_PRODUCT_PRO : env.CREEM_PRODUCT_BUSINESS)?.trim() || null;
+  return secretEnv(plan === 'pro' ? 'CREEM_PRODUCT_PRO' : 'CREEM_PRODUCT_BUSINESS', env) || null;
 }
 
 /** The product id — never client-supplied metadata — decides which plan a payment unlocks. */
 export function planForProduct(productId: string | null | undefined, env: Env = process.env): PaidPlan | null {
   if (!productId) return null;
-  if (productId === env.CREEM_PRODUCT_PRO?.trim()) return 'pro';
-  if (productId === env.CREEM_PRODUCT_BUSINESS?.trim()) return 'business';
+  const [pro, business] = [secretEnv('CREEM_PRODUCT_PRO', env), secretEnv('CREEM_PRODUCT_BUSINESS', env)];
+  // Identical ids cannot be told apart; refuse to guess which plan was paid for.
+  if (pro === business) return null;
+  if (productId === pro) return 'pro';
+  if (productId === business) return 'business';
   return null;
 }
 
@@ -36,8 +39,19 @@ export function creemApiBase(env: Env = process.env): string {
   return env.CREEM_API_KEY?.startsWith('creem_test_') ? 'https://test-api.creem.io' : 'https://api.creem.io';
 }
 
+/** Webhook signing secret, or '' when missing or still the `.env.example` placeholder. */
+export function creemWebhookSecret(env: Env = process.env): string {
+  return secretEnv('CREEM_WEBHOOK_SECRET', env);
+}
+
+/**
+ * Checkout is offered only when a payment can also be turned into a plan: the
+ * API key, the webhook secret and two distinct product ids must all be set.
+ * Otherwise a customer could pay and stay on Free.
+ */
 export function billingConfigured(env: Env = process.env): boolean {
-  return billingProvider(env) === 'creem' && Boolean(env.CREEM_API_KEY);
+  const [pro, business] = [secretEnv('CREEM_PRODUCT_PRO', env), secretEnv('CREEM_PRODUCT_BUSINESS', env)];
+  return billingProvider(env) === 'creem' && Boolean(secretEnv('CREEM_API_KEY', env) && creemWebhookSecret(env) && pro && business && pro !== business);
 }
 
 export interface CheckoutPayload {

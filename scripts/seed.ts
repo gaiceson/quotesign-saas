@@ -4,6 +4,7 @@
  * Add SEED_DEMO=1 to also create and send a sample quote.
  */
 import { getDb } from '../src/lib/db';
+import { isPlaceholder } from '../src/lib/env';
 import { AppError } from '../src/lib/errors';
 import { getWorkspace, signup } from '../src/lib/services/auth';
 import { createQuote, getQuote, quoteLink } from '../src/lib/services/quotes';
@@ -18,8 +19,8 @@ try {
 async function main() {
   const email = process.env.SEED_EMAIL ?? 'owner@example.com';
   const password = process.env.SEED_PASSWORD ?? '';
-  if (password.length < 8) {
-    console.error('Set SEED_PASSWORD (8+ characters) before running db:seed.');
+  if (password.length < 8 || isPlaceholder(password)) {
+    console.error('Set SEED_PASSWORD to your own password (8+ characters, not the .env.example placeholder) before running db:seed.');
     process.exit(1);
   }
   const db = getDb();

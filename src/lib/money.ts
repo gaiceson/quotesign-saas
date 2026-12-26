@@ -19,15 +19,19 @@ export function currencyDecimals(currency: Currency): number {
 /**
  * Parses a non-negative decimal such as "1,234.50" into an integer scaled by
  * 10^decimals. Returns null when malformed, negative, or more precise than
- * `decimals` allows (trailing zeros are tolerated).
+ * `decimals` allows (trailing zeros are tolerated). Commas are accepted only
+ * as well-formed thousands separators: "12,50" is rejected rather than read as
+ * 1250, so a decimal comma can never silently inflate an amount.
  */
 export function parseDecimal(raw: unknown, decimals: number): number | null {
   if (typeof raw !== 'string') return null;
-  const m = /^(\d{1,12})(?:\.(\d{0,9}))?$/.exec(raw.trim().replace(/,/g, ''));
+  const m = /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{0,9}))?$/.exec(raw.trim());
   if (!m) return null;
+  const int = m[1]!.replace(/,/g, '');
+  if (int.length > 12) return null;
   const frac = m[2] ?? '';
   if (/[1-9]/.test(frac.slice(decimals))) return null;
-  const scaled = Number(m[1]) * 10 ** decimals + Number(frac.slice(0, decimals).padEnd(decimals, '0') || '0');
+  const scaled = Number(int) * 10 ** decimals + Number(frac.slice(0, decimals).padEnd(decimals, '0') || '0');
   return Number.isSafeInteger(scaled) ? scaled : null;
 }
 

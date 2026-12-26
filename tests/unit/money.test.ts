@@ -27,6 +27,8 @@ describe('parseMoney', () => {
     ['0', 'USD', 0],
     ['1200000', 'KRW', 1_200_000],
     ['1,200,000', 'KRW', 1_200_000],
+    ['12,345,678.9', 'USD', 1_234_567_890],
+    ['999,999,999,999', 'KRW', 999_999_999_999],
     ['500.00', 'KRW', 500],
   ] as const)('parses %j %s → %d minor units', (raw, currency, minor) => {
     expect(parseMoney(raw, currency)).toBe(minor);
@@ -43,6 +45,16 @@ describe('parseMoney', () => {
     ['1234567890123', 'USD'],
     ['.5', 'USD'],
     ['5 USD', 'USD'],
+    // A decimal comma must be refused, never read as a thousands separator.
+    ['12,50', 'EUR'],
+    ['1,5', 'USD'],
+    ['7,5', 'EUR'],
+    ['1,23,456', 'USD'],
+    ['1,2345', 'USD'],
+    [',500', 'USD'],
+    ['1,,000', 'USD'],
+    ['1.234,56', 'EUR'],
+    ['1 234.50', 'USD'],
   ] as const)('rejects %j for %s', (raw, currency) => {
     expect(parseMoney(raw, currency)).toBeNull();
   });

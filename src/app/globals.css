@@ -1017,8 +1017,16 @@ details > summary {
 @media print {
   .no-print,
   .site-header,
-  .site-footer {
+  .site-footer,
+  .side,
+  .main > footer {
     display: none !important;
+  }
+  .app {
+    display: block;
+  }
+  .main {
+    padding: 0;
   }
   body {
     background: #fff;

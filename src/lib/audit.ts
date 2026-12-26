@@ -31,14 +31,18 @@ export function logAudit(
     entry.action,
     entry.entityType,
     entry.entityId,
-    (entry.detail ?? '').slice(0, 1000),
+    (entry.detail ?? '').slice(0, 2500),
     entry.actor.ip ?? null,
     entry.now ?? Date.now(),
   );
 }
 
-export function listAudit(db: Db, workspaceId: string, limit = 200): AuditRow[] {
-  return db.prepare('SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY id DESC LIMIT ?').all(workspaceId, limit) as AuditRow[];
+export function listAudit(db: Db, workspaceId: string, limit = 200, offset = 0): AuditRow[] {
+  return db.prepare('SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(workspaceId, limit, offset) as AuditRow[];
+}
+
+export function countAudit(db: Db, workspaceId: string): number {
+  return (db.prepare('SELECT COUNT(*) AS n FROM audit_logs WHERE workspace_id = ?').get(workspaceId) as { n: number }).n;
 }
 
 /** Activity for a single quote (views, signature, revision requests, edits). */

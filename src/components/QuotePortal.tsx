@@ -174,7 +174,7 @@ export function QuotePortal({
             <div className="form-grid">
               <div>
                 <label htmlFor="signerName">{t.signerName}</label>
-                <input id="signerName" name="signerName" type="text" required maxLength={100} autoComplete="name" defaultValue={defaultSigner} />
+                <input id="signerName" name="signerName" type="text" required maxLength={120} autoComplete="name" defaultValue={defaultSigner} />
               </div>
               <div>
                 <label htmlFor="signerTitle">{t.signerTitle}</label>
@@ -239,6 +239,7 @@ export function QuotePortal({
               {t.revisionIntro}
             </p>
             <form method="post" action={`/api/q/${token}/revision`}>
+              <input type="hidden" name="revision" value={revision} />
               <div className="field">
                 <label htmlFor="revisionAuthor">{t.revisionName}</label>
                 <input id="revisionAuthor" name="author" type="text" maxLength={100} autoComplete="name" />

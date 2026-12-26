@@ -4,15 +4,29 @@ import { newId } from '../ids';
 import { logAudit } from '../audit';
 import { limitsFor } from '../plans';
 import { requireText } from '../validate';
+import { inspectJpeg, inspectPng } from '../files/image';
 import { detectFileType } from '../files/magic';
 import { deleteFile, readFile, saveFile, storageKey } from '../files/storage';
 import type { Actor, WorkspaceRow } from '../types';
 
 export const MAX_LOGO_BYTES = 1024 * 1024;
 const COLOR_RE = /^#[0-9a-f]{6}$/i;
+const LOGO_LIMITS = { maxDimension: 2000, maxDecodedBytes: 2000 * 2000 * 8 + 4096 };
 
-export function renameWorkspace(db: Db, workspaceId: string, nameRaw: unknown): void {
-  db.prepare('UPDATE workspaces SET name = ? WHERE id = ?').run(requireText(nameRaw, 100), workspaceId);
+/**
+ * The seller's name is part of every signed document. Renaming therefore bumps
+ * the revision of quotes that are out for signature: a client who still has the
+ * old name on screen is asked to review again instead of signing under a name
+ * they never saw.
+ */
+export function renameWorkspace(db: Db, workspaceId: string, nameRaw: unknown, now: number = Date.now()): void {
+  const name = requireText(nameRaw, 100);
+  db.transaction(() => {
+    const current = db.prepare('SELECT name FROM workspaces WHERE id = ?').get(workspaceId) as { name: string } | undefined;
+    if (!current || current.name === name) return;
+    db.prepare('UPDATE workspaces SET name = ? WHERE id = ?').run(name, workspaceId);
+    db.prepare(`UPDATE quotes SET revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND status IN ('sent','viewed','revision_requested')`).run(now, workspaceId);
+  }).immediate();
 }
 
 /** Brand settings (Pro and Business): accent colour and logo on the client portal and certificate. */
@@ -30,8 +44,11 @@ export function updateBranding(
   let logoMime = workspace.brand_logo_mime;
   let stale: string | null = null;
   if (input.logo && input.logo.byteLength > 0) {
+    if (input.logo.byteLength > MAX_LOGO_BYTES) throw new AppError('logo_invalid');
     const mime = detectFileType(input.logo);
-    if ((mime !== 'image/png' && mime !== 'image/jpeg') || input.logo.byteLength > MAX_LOGO_BYTES) throw new AppError('logo_invalid');
+    // Magic bytes pick the format; the file must then be a picture a browser can really decode.
+    const image = mime === 'image/png' ? inspectPng(input.logo, LOGO_LIMITS) : mime === 'image/jpeg' ? inspectJpeg(input.logo, LOGO_LIMITS) : null;
+    if ((mime !== 'image/png' && mime !== 'image/jpeg') || !image) throw new AppError('logo_invalid');
     stale = logoKey;
     logoKey = storageKey(workspace.id, newId());
     logoMime = mime;

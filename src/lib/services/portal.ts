@@ -9,6 +9,7 @@ import { rateLimit } from '../rate-limit';
 import { sha256Hex } from '../tokens';
 import { optionalText, requireText } from '../validate';
 import { queueEmail } from '../email/send';
+import { inspectPng } from '../files/image';
 import { listOwners } from './auth';
 import { dashboardLink, quoteLink, resolveQuote, type PortalContext } from './quotes';
 import type { QuoteItemRow, QuoteRow, SignatureRow, WorkspaceRow } from '../types';
@@ -25,11 +26,15 @@ export const VIEW_WINDOW_SEC = 5 * 60;
  * view was counted.
  */
 export function recordView(db: Db, ctx: PortalContext, ip: string, now: number = Date.now()): boolean {
-  const { quote, workspace } = ctx;
-  if (quote.status !== 'sent' && quote.status !== 'viewed' && quote.status !== 'revision_requested') return false;
+  const { workspace } = ctx;
   return db
     .transaction(() => {
-      if (!rateLimit(db, `view:${quote.id}:${ip}`, 1, VIEW_WINDOW_SEC, now).ok) return false;
+      // The caller's copy may be stale (the page awaits between loading and recording), so read the row again.
+      const quote = db.prepare('SELECT * FROM quotes WHERE id = ?').get(ctx.quote.id) as QuoteRow | undefined;
+      if (!quote || quote.archived_at !== null) return false;
+      if (quote.status !== 'sent' && quote.status !== 'viewed' && quote.status !== 'revision_requested') return false;
+      // Keyed by delivery too: opening a re-sent quote counts even right after viewing the previous version.
+      if (!rateLimit(db, `view:${quote.id}:${quote.sent_at ?? 0}:${ip}`, 1, VIEW_WINDOW_SEC, now).ok) return false;
       const row = db
         .prepare(
           `UPDATE quotes SET view_count = view_count + 1, first_viewed_at = COALESCE(first_viewed_at, ?), last_viewed_at = ?,
@@ -65,14 +70,16 @@ export function recordView(db: Db, ctx: PortalContext, ip: string, now: number =
 // ── Signature image ──────────────────────────────────────────────────
 
 export const MAX_SIGNATURE_BYTES = 256 * 1024;
-const MAX_SIGNATURE_DIMENSION = 2000;
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** The signature pad is 600 × 180; this leaves room for high-density canvases without accepting decompression bombs. */
+const SIGNATURE_LIMITS = { maxDimension: 2000, maxDecodedBytes: 8 * 1024 * 1024 };
 const DATA_URL_RE = /^data:image\/png;base64,([A-Za-z0-9+/]+={0,2})$/;
 
 /**
  * Decodes the `data:image/png;base64,…` produced by the signature canvas.
- * The payload must be a real PNG (magic bytes + IHDR) of sane dimensions; the
- * MIME label alone is never trusted. Throws `signature_required` when empty.
+ * The payload must be a complete PNG that actually decodes (chunk checksums and
+ * pixel data are verified) and has sane dimensions; the MIME label alone is
+ * never trusted. Throws `signature_required` when nothing was drawn — an empty
+ * string or an untouched, fully transparent canvas.
  */
 export function parseSignatureImage(dataUrl: unknown): Buffer {
   if (typeof dataUrl !== 'string' || !dataUrl.trim()) throw new AppError('signature_required');
@@ -81,9 +88,10 @@ export function parseSignatureImage(dataUrl: unknown): Buffer {
   const m = DATA_URL_RE.exec(dataUrl.trim());
   if (!m) throw new AppError('signature_invalid');
   const bytes = Buffer.from(m[1]!, 'base64');
-  if (bytes.length > MAX_SIGNATURE_BYTES || bytes.length < 33 || !bytes.subarray(0, 8).equals(PNG_MAGIC) || bytes.toString('latin1', 12, 16) !== 'IHDR') throw new AppError('signature_invalid');
-  const [width, height] = [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
-  if (width < 1 || height < 1 || width > MAX_SIGNATURE_DIMENSION || height > MAX_SIGNATURE_DIMENSION) throw new AppError('signature_invalid');
+  if (bytes.length > MAX_SIGNATURE_BYTES) throw new AppError('signature_invalid');
+  const image = inspectPng(bytes, SIGNATURE_LIMITS);
+  if (!image) throw new AppError('signature_invalid');
+  if (image.blank) throw new AppError('signature_required');
   return bytes;
 }
 
@@ -159,7 +167,7 @@ export interface AcceptInput {
 export function acceptQuote(db: Db, input: AcceptInput): { signatureId: string; docHash: string; total: number } {
   const now = input.now ?? Date.now();
   if (!input.consent) throw new AppError('consent_required');
-  const signerName = requireText(input.signerName, 100, 'signer_required');
+  const signerName = requireText(input.signerName, 120, 'signer_required');
   const signerTitle = optionalText(input.signerTitle, 100);
   const kind = input.kind === 'typed' ? 'typed' : 'drawn';
   const image = kind === 'drawn' ? parseSignatureImage(input.signatureData) : null;
@@ -200,7 +208,7 @@ export function acceptQuote(db: Db, input: AcceptInput): { signatureId: string; 
         action: 'quote.accepted',
         entityType: 'quote',
         entityId: quote.id,
-        detail: `${quote.number} · ${money} · ${kind} signature · sha256:${docHash}`,
+        detail: `${quote.number} · ${money} · ${kind} signature · record ${signatureId} · sha256:${docHash}`,
         now,
       });
 
@@ -221,6 +229,7 @@ export function acceptQuote(db: Db, input: AcceptInput): { signatureId: string; 
           template: 'quote_signed_copy',
           locale: quote.locale,
           vars: { workspaceName: workspace.name, signerName, number: quote.number, title: quote.title, total: money, docHash, link: `${quoteLink(db, quote)}/certificate` },
+          quote: { id: quote.id, tokenVersion: quote.token_version, revision: quote.revision },
         });
       }
       return { signatureId, docHash, total };
@@ -230,8 +239,12 @@ export function acceptQuote(db: Db, input: AcceptInput): { signatureId: string; 
 
 // ── Request revision ─────────────────────────────────────────────────
 
-/** The client asks for changes instead of signing. Locks signing until the seller re-sends. */
-export function requestRevision(db: Db, input: { token: string; comment: unknown; author?: unknown; ip: string; now?: number }): void {
+/**
+ * The client asks for changes instead of signing. Locks signing until the seller re-sends.
+ * `revision` is the version the client was looking at; a request written against an
+ * older version is refused so it cannot block a newer quote the client has not seen.
+ */
+export function requestRevision(db: Db, input: { token: string; revision?: number; comment: unknown; author?: unknown; ip: string; now?: number }): void {
   const now = input.now ?? Date.now();
   const raw = typeof input.comment === 'string' ? input.comment.replace(/\r\n?/g, '\n').trim() : '';
   if (!raw) throw new AppError('comment_required');
@@ -244,6 +257,7 @@ export function requestRevision(db: Db, input: { token: string; comment: unknown
     const { quote, workspace } = ctx;
     if (quote.status === 'accepted') throw new AppError('already_accepted');
     if (quote.status !== 'sent' && quote.status !== 'viewed') throw new AppError('invalid_state');
+    if (input.revision !== undefined && input.revision !== quote.revision) throw new AppError('quote_changed');
 
     db.prepare(`UPDATE quotes SET status = 'revision_requested', updated_at = ? WHERE id = ?`).run(now, quote.id);
     db.prepare('INSERT INTO quote_revisions (quote_id, workspace_id, author, comment, quote_revision, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(

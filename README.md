@@ -59,7 +59,7 @@ All settings are environment variables; see [.env.example](.env.example).
 | `UPLOAD_DIR` | Directory for brand logos. |
 | `ALLOW_SIGNUP` | `false` closes public registration. |
 | `BILLING_PROVIDER` | `creem`. |
-| `CREEM_API_KEY`, `CREEM_WEBHOOK_SECRET` | Creem credentials. |
+| `CREEM_API_KEY`, `CREEM_WEBHOOK_SECRET` | Creem credentials. Upgrades are offered only when the API key, the webhook secret and two different product ids are all set. |
 | `CREEM_PRODUCT_PRO`, `CREEM_PRODUCT_BUSINESS` | Creem product ids for the $49 and $99 plans. |
 | `BILLING_PORTAL_URL` | Customer portal link shown on the billing page. |
 | `EMAIL_DRIVER` | `log` (stored in `email_outbox` only) or `resend` (needs `RESEND_API_KEY`, `EMAIL_FROM`). |
@@ -95,11 +95,13 @@ ingress:
   - service: http_status:404
 ```
 
-Daily maintenance (email retries, pruning of rate-limit counters and expired sessions):
+Daily maintenance (email retries, pruning of rate-limit counters, expired sessions and outbox rows older than 90 days). cron does not read the app's `.env`, so the entry loads it first (adjust the path):
 
 ```cron
-15 3 * * * curl -fsS -X POST -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3902/api/cron/daily
+15 3 * * * cd /srv/quotesign && set -a && . ./.env && set +a && curl -fsS -X POST -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3902/api/cron/daily
 ```
+
+Values still set to their `.env.example` placeholder (`replace-with-…`) are treated as not set: the app logs a warning at startup, signs links with an auto-generated secret, and keeps billing and the cron endpoint disabled until real values are provided.
 
 Back up `.data/` (database and logos).
 
@@ -107,11 +109,14 @@ Back up `.data/` (database and logos).
 
 - Passwords are hashed with scrypt. Session tokens are random; only their SHA-256 is stored. The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS.
 - Every dashboard query is scoped by workspace id; cross-tenant access returns 404.
-- Rate limits live in the `rate_limits` table, so they hold across restarts. The client IP is taken from `CF-Connecting-IP` first, then `X-Forwarded-For`. Login, signup, signing and revision requests are limited.
-- Magic links are HMAC-signed and verified in constant time; nothing token-shaped is stored. Client pages are `noindex`, `no-referrer` and `no-store`.
-- Signature images must be genuine PNGs (magic bytes and header checked, size and dimensions capped).
+- Rate limits live in the `rate_limits` table, so they hold across restarts. The client IP is taken from `CF-Connecting-IP` first, then `X-Forwarded-For`. Login, signup, signing and revision requests are limited per IP; signing and revision requests are also limited per quote (charged only for a link that resolves), and emails to a client are limited per quote.
+- Signing and revision requests posted from another site are refused (`Sec-Fetch-Site`, with an `Origin` fallback).
+- Magic links are HMAC-signed and verified in constant time, and the `quotes` table stores no token. The link does appear in the email sent to the client: its copy in `email_outbox` has the link removed once the email is delivered or cancelled, and rows are deleted after 90 days. With `EMAIL_DRIVER=log` nothing is delivered, so those rows keep the link until they are pruned. Changing the client's name, company or email on a sent quote issues a new link and revokes the old one. Client pages are `noindex`, `no-referrer` and `no-store`.
+- Signature images and logos are validated structurally, not by their first bytes: PNG chunk checksums, header fields and the inflated pixel data must be consistent (JPEG: segment chain through the frame header to the end marker), with size and dimension caps. An untouched signature canvas is rejected.
+- A paid plan is valid through the period Creem last confirmed plus seven days, so a lost cancellation webhook cannot leave a workspace on a paid plan forever. A subscription is bound to one workspace.
 - Money is stored as integer minor units; quantities in thousandths; rates in basis points. Totals are computed by the same pure module on server and client, and the server never trusts client totals.
-- A quote can be accepted once. Editing a quote bumps its revision, and a signing form from an older revision is rejected.
+- A quote can be accepted once. Editing a quote — or renaming the workspace that issued it — bumps its revision, and a signing or revision form from an older revision is rejected.
+- The signed certificate stays available to the seller from the dashboard after the quote is archived (archiving disables the client link).
 
 ## Tests
 

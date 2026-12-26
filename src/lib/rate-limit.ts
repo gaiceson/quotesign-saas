@@ -57,8 +57,8 @@ export const LIMITS = {
   signQuote: [10, 10 * 60],
   revisionIp: [10, 10 * 60],
   revisionQuote: [5, 60 * 60],
-  /** Re-sent quote emails per quote, so a client cannot be mail-bombed. */
-  emailResend: [5, 60 * 60],
+  /** Emails to the client per quote (first send, save & send, "email link again"), so a client cannot be mail-bombed. */
+  quoteEmail: [5, 60 * 60],
 } as const satisfies Record<string, readonly [number, number]>;
 
 export function hit(db: Db, policy: keyof typeof LIMITS, subject: string, now?: number): RateLimitResult {

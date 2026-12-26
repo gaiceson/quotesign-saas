@@ -3,7 +3,7 @@ import { POST } from '@/app/api/webhooks/billing/route';
 import { setDbForTests, type Db } from '@/lib/db';
 import { listAudit } from '@/lib/audit';
 import { signCreemPayload } from '@/lib/billing/creem';
-import { hasLiveSubscription, isCreemEvent, processBillingEvent, startPlanChange, type CreemEvent } from '@/lib/billing/webhook';
+import { hasLiveSubscription, isCreemEvent, processBillingEvent, RENEWAL_GRACE_MS, startPlanChange, type CreemEvent } from '@/lib/billing/webhook';
 import { effectivePlan, limitsFor } from '@/lib/plans';
 import { count, expectCode, makeTenant, reload, testDb, type Tenant } from '../helpers';
 
@@ -118,7 +118,127 @@ describe('plan promotion', () => {
   });
 });
 
+describe('paid-through date', () => {
+  it('keeps a paid plan only through the confirmed period plus a grace window', () => {
+    run(checkout('prod_pro'));
+    const periodEnd = NOW + 30 * DAY;
+    run(subscription('subscription.paid', { periodEnd }));
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: periodEnd + RENEWAL_GRACE_MS });
+    // The final cancellation / expiry webhook never arrives: the plan still ends by itself.
+    expect(effectivePlan(ws(), periodEnd + RENEWAL_GRACE_MS - 1)).toBe('pro');
+    expect(effectivePlan(ws(), periodEnd + RENEWAL_GRACE_MS)).toBe('free');
+  });
+
+  it('moves the date forward with every renewal', () => {
+    run(checkout('prod_pro'));
+    run(subscription('subscription.paid', { periodEnd: NOW + 30 * DAY }));
+    run(subscription('subscription.paid', { periodEnd: NOW + 60 * DAY, at: NOW + 30 * DAY }), NOW + 30 * DAY);
+    expect(ws().plan_expires_at).toBe(NOW + 60 * DAY + RENEWAL_GRACE_MS);
+    expect(effectivePlan(ws(), NOW + 50 * DAY)).toBe('pro');
+  });
+
+  it('sets no date when Creem did not report a period, or reported one long past', () => {
+    run(checkout('prod_pro'));
+    expect(ws().plan_expires_at).toBeNull();
+    run(subscription('subscription.paid', { periodEnd: NOW - 30 * DAY }));
+    expect(ws()).toMatchObject({ plan: 'pro', plan_expires_at: null });
+  });
+
+  it('remembers the period end of a scheduled cancellation', () => {
+    run(checkout('prod_pro'));
+    const periodEnd = NOW + 12 * DAY;
+    expect(run(subscription('subscription.scheduled_cancel', { periodEnd, at: NOW + 2000 }))).toBe('cancel_scheduled');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceling', plan_expires_at: periodEnd });
+    // Access ends on that date even if the closing subscription.canceled is lost.
+    expect(effectivePlan(ws(), periodEnd - 1)).toBe('pro');
+    expect(effectivePlan(ws(), periodEnd)).toBe('free');
+    expect(limitsFor(ws(), periodEnd)).toEqual(limitsFor({ plan: 'free', plan_expires_at: null }));
+  });
+
+  it('resumes a cancellation that was withdrawn', () => {
+    run(checkout('prod_pro'));
+    run(subscription('subscription.scheduled_cancel', { periodEnd: NOW + 12 * DAY, at: NOW + 2000 }));
+    expect(run(subscription('subscription.paid', { periodEnd: NOW + 42 * DAY, at: NOW + 3000 }))).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan_status: 'active', plan_expires_at: NOW + 42 * DAY + RENEWAL_GRACE_MS });
+  });
+});
+
+describe('event ordering and ownership', () => {
+  it('still grants the plan when a cancellation overtakes its own payment event', () => {
+    // Delivered first, although it happened later.
+    expect(run(subscription('subscription.canceled', { status: 'canceled', periodEnd: NOW + 20 * DAY, at: NOW + 5000 }))).toBe('ignored_other_subscription');
+    expect(ws()).toMatchObject({ plan: 'free', billing_event_at: 0, billing_subscription_id: null });
+    expect(run(subscription('subscription.paid', { periodEnd: NOW + 20 * DAY, at: NOW + 1000 }))).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
+    // What the customer paid for is bounded even though the cancellation itself was dropped.
+    expect(effectivePlan(ws(), NOW + 20 * DAY + RENEWAL_GRACE_MS)).toBe('free');
+  });
+
+  it.each(['subscription.expired', 'subscription.paused', 'subscription.scheduled_cancel'])('%s for a subscription the workspace never had changes nothing', (type) => {
+    expect(run(subscription(type, { at: NOW + 5000 }))).toBe('ignored_other_subscription');
+    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'none', billing_event_at: 0 });
+  });
+
+  it('never lets one subscription unlock a second workspace', async () => {
+    const other = await makeTenant(db);
+    run(checkout('prod_pro'));
+    // Same subscription, replayed with another workspace in its metadata.
+    expect(run(checkout('prod_biz', { created_at: NOW + 1000 }, other.workspace.id))).toBe('plan_granted');
+    expect(run(subscription('subscription.paid', { product: 'prod_biz', at: NOW + 2000, metadata: { workspace_id: other.workspace.id } }))).toBe('plan_granted');
+    expect(reload(db, other).workspace).toMatchObject({ plan: 'free', billing_subscription_id: null });
+    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_1' });
+    expect(count(db, 'workspaces', `billing_subscription_id = 'sub_1'`)).toBe(1);
+    // The database refuses it as well.
+    expect(() => db.prepare(`UPDATE workspaces SET billing_subscription_id = 'sub_1' WHERE id = ?`).run(other.workspace.id)).toThrow(/UNIQUE/);
+  });
+
+  it('records it when a second checkout replaces a subscription that is still being billed', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    run(checkout('prod_pro'));
+    const second = checkout('prod_biz', { created_at: NOW + 1000 });
+    (second.object!.subscription as { id: string }).id = 'sub_2';
+    expect(run(second)).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
+    expect(listAudit(db, t.workspace.id).map((a) => a.detail)).toContain('subscription sub_1 was replaced by sub_2 while still live; cancel or refund the old one in Creem');
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('says nothing when a new checkout follows a subscription that has ended', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    run(checkout('prod_pro'));
+    run(subscription('subscription.expired', { at: NOW + 1000 }));
+    const second = checkout('prod_biz', { created_at: NOW + 2000 });
+    (second.object!.subscription as { id: string }).id = 'sub_2';
+    run(second);
+    expect(warn).not.toHaveBeenCalled();
+    expect(listAudit(db, t.workspace.id).some((a) => a.detail?.includes('replaced'))).toBe(false);
+    warn.mockRestore();
+  });
+});
+
 describe('idempotency (billing_events)', () => {
+  it('processes an event again once the reason it was ignored has been fixed', () => {
+    // The product id was not configured yet when the payment came in.
+    const paid = checkout('prod_new_pro');
+    expect(run(paid)).toBe('ignored_unknown_product');
+    expect(ws().plan).toBe('free');
+    // The operator fixes CREEM_PRODUCT_PRO and resends the event from Creem.
+    expect(processBillingEvent(db, paid, { ...ENV, CREEM_PRODUCT_PRO: 'prod_new_pro' }, NOW)).toBe('plan_granted');
+    expect(ws().plan).toBe('pro');
+    expect(db.prepare('SELECT outcome FROM billing_events WHERE id = ?').get(paid.id)).toEqual({ outcome: 'plan_granted' });
+    expect(count(db, 'billing_events')).toBe(1);
+    // From here on it is an ordinary duplicate.
+    expect(processBillingEvent(db, paid, { ...ENV, CREEM_PRODUCT_PRO: 'prod_new_pro' }, NOW)).toBe('duplicate');
+  });
+
+  it('processes an event again once its workspace exists', () => {
+    const orphan = checkout('prod_pro', {}, 'ws_does_not_exist');
+    expect(run(orphan)).toBe('ignored_unknown_workspace');
+    expect(run(orphan)).toBe('ignored_unknown_workspace');
+    expect(count(db, 'billing_events')).toBe(1);
+  });
+
   it('processes a redelivered event exactly once', () => {
     const event = checkout('prod_pro');
     expect(run(event)).toBe('plan_granted');
@@ -215,7 +335,7 @@ describe('cancellation and expiry', () => {
 });
 
 describe('startPlanChange (checkout vs. in-place upgrade)', () => {
-  const BILLING_ENV = { ...ENV, APP_URL: 'https://quotesign.test', BILLING_PROVIDER: 'creem', CREEM_API_KEY: 'creem_live_key' };
+  const BILLING_ENV = { ...ENV, APP_URL: 'https://quotesign.test', BILLING_PROVIDER: 'creem', CREEM_API_KEY: 'creem_live_key', CREEM_WEBHOOK_SECRET: 'integration-test-webhook-secret' };
   const buyer = () => ({ ...t.actor, email: t.user.email });
 
   it('opens a new checkout when the workspace has no running subscription', async () => {
@@ -290,6 +410,14 @@ describe('startPlanChange (checkout vs. in-place upgrade)', () => {
     expect(hasLiveSubscription(ws(), NOW + 2000)).toBe(false);
     const fetchMock = vi.fn(async () => Response.json({ checkout_url: 'https://checkout.creem.io/ch_10' }));
     expect((await startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, fetchMock as unknown as typeof fetch, NOW + 2 * DAY)).kind).toBe('checkout');
+  });
+
+  it('refuses to start a checkout that the webhook could never complete', async () => {
+    const fetchMock = vi.fn();
+    for (const broken of [{ ...BILLING_ENV, CREEM_WEBHOOK_SECRET: '' }, { ...BILLING_ENV, CREEM_WEBHOOK_SECRET: 'replace-with-your-creem-webhook-secret' }, { ...BILLING_ENV, CREEM_PRODUCT_BUSINESS: 'prod_pro' }]) {
+      await expectCode(() => startPlanChange(db, ws(), buyer(), 'pro', broken, fetchMock as unknown as typeof fetch, NOW), 'billing_not_configured');
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('reports billing_not_configured without an API key', async () => {

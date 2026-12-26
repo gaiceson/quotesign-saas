@@ -28,7 +28,7 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
       <section className="card">
         <p style={{ margin: 0 }}>
           {t.currentPlan}: <strong data-testid="current-plan">{d.pricing[plan].name}</strong> · {t.status}: {t.statuses[status] ?? status}
-          {plan !== 'free' && workspace.plan_expires_at ? ` · ${t.accessUntil} ${new Date(workspace.plan_expires_at).toISOString().slice(0, 10)}` : ''}
+          {plan !== 'free' && workspace.plan_expires_at && (status === 'canceling' || status === 'canceled') ? ` · ${t.accessUntil} ${new Date(workspace.plan_expires_at).toISOString().slice(0, 10)}` : ''}
         </p>
       </section>
 

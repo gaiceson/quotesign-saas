@@ -1,10 +1,11 @@
+import { deflateSync } from 'node:zlib';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Db } from '@/lib/db';
 import { listEntityAudit } from '@/lib/audit';
 import { sha256Hex } from '@/lib/tokens';
 import { MAX_SIGNATURE_BYTES, VIEW_WINDOW_SEC, buildSnapshot, parseSignatureImage, parseSnapshot, recordView, requestRevision, verifySignature } from '@/lib/services/portal';
 import { archiveQuote, countActiveQuotes, resolveQuote, sendQuote, updateQuote } from '@/lib/services/quotes';
-import { DAY, EXE, JPG, NOW, PNG, SIGNATURE, accept, addonId, count, dataUrl, detailOf, expectCode, makePng, makeScenario, outbox, quoteInput, testDb, type Scenario } from '../helpers';
+import { DAY, EXE, JPG, NOW, PNG, SIGNATURE, accept, addonId, count, dataUrl, detailOf, expectCode, makePng, makeScenario, outbox, pngChunk, PNG_SIGNATURE, quoteInput, testDb, type Scenario } from '../helpers';
 
 let db: Db;
 beforeEach(() => {
@@ -12,6 +13,18 @@ beforeEach(() => {
 });
 
 const CLIENT_IP = '198.51.100.24';
+const ihdr = (width: number, height: number) => {
+  const b = Buffer.alloc(13);
+  b.writeUInt32BE(width, 0);
+  b.writeUInt32BE(height, 4);
+  b.set([8, 6, 0, 0, 0], 8);
+  return b;
+};
+const corrupt = (bytes: Buffer, at: number) => {
+  const copy = Buffer.from(bytes);
+  copy[at] = copy[at]! ^ 0xff;
+  return copy;
+};
 const view = (s: Scenario, ip = CLIENT_IP, now = NOW + 60_000) => recordView(db, resolveQuote(db, s.token)!, ip, now);
 
 describe('view tracking', () => {
@@ -63,6 +76,30 @@ describe('view tracking', () => {
     expect(detailOf(db, done).quote).toMatchObject({ status: 'accepted', view_count: 0 });
   });
 
+  it('counts the first look at a re-sent quote even right after viewing the previous one', async () => {
+    const s = await makeScenario(db);
+    const t0 = NOW + 60_000;
+    expect(view(s, CLIENT_IP, t0)).toBe(true);
+    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ taxRate: '5' }), { send: true, now: t0 + 30_000 });
+    expect(detailOf(db, s).quote.status).toBe('sent');
+    expect(view(s, CLIENT_IP, t0 + 60_000)).toBe(true);
+    expect(detailOf(db, s).quote).toMatchObject({ status: 'viewed', view_count: 2 });
+  });
+
+  it('decides on the stored quote, not on the caller’s stale copy', async () => {
+    const s = await makeScenario(db);
+    const [first, second] = [resolveQuote(db, s.token)!, resolveQuote(db, s.token)!];
+    // Two requests loaded the quote before either recorded its view.
+    expect(recordView(db, first, '198.51.100.1', NOW)).toBe(true);
+    expect(recordView(db, second, '198.51.100.2', NOW)).toBe(true);
+    expect(outbox(db, 'quote_viewed')).toHaveLength(1);
+    // A page loaded before the quote was archived must not count a view afterwards.
+    const stale = resolveQuote(db, s.token)!;
+    archiveQuote(db, s.workspace.id, s.actor, s.quoteId, NOW);
+    expect(recordView(db, stale, '198.51.100.3', NOW)).toBe(false);
+    expect(detailOf(db, s).quote.view_count).toBe(2);
+  });
+
   it('keeps one quote’s views apart from another’s', async () => {
     const a = await makeScenario(db);
     const b = await makeScenario(db);
@@ -78,6 +115,16 @@ describe('signature image', () => {
     expect(parseSignatureImage(SIGNATURE).equals(PNG)).toBe(true);
   });
 
+  it('treats an untouched (fully transparent) canvas as no signature', async () => {
+    await expectCode(() => parseSignatureImage(dataUrl(makePng(600, 180, { ink: false }))), 'signature_required');
+  });
+
+  it('accepts a signer whose name is as long as a client name may be', async () => {
+    const s = await makeScenario(db, { input: { clientName: 'N'.repeat(120) } });
+    accept(db, s, { signerName: 'N'.repeat(120) });
+    expect(detailOf(db, s).signature!.signer_name).toHaveLength(120);
+  });
+
   it.each([undefined, null, '', '   ', 42])('requires a signature (%j)', async (v) => {
     await expectCode(() => parseSignatureImage(v), 'signature_required');
   });
@@ -90,6 +137,12 @@ describe('signature image', () => {
     ['text that is not a data URL', 'hello'],
     ['invalid base64', 'data:image/png;base64,@@@@'],
     ['a truncated PNG', dataUrl(PNG.subarray(0, 20))],
+    ['a PNG cut off before its end marker', dataUrl(PNG.subarray(0, PNG.length - 12))],
+    ['a PNG with a corrupted checksum', dataUrl(corrupt(PNG, 30))],
+    ['a PNG whose pixel data is too short for its size', dataUrl(Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr(600, 180)), pngChunk('IDAT', deflateSync(Buffer.alloc(16))), pngChunk('IEND', Buffer.alloc(0))]))],
+    ['a PNG whose pixel data is not zlib', dataUrl(Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr(4, 4)), pngChunk('IDAT', Buffer.from('not compressed')), pngChunk('IEND', Buffer.alloc(0))]))],
+    ['a PNG with data appended after its end', dataUrl(Buffer.concat([PNG, Buffer.from('<script>alert(1)</script>')]))],
+    ['a PNG without pixel data', dataUrl(Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr(4, 4)), pngChunk('IEND', Buffer.alloc(0))]))],
     ['a PNG with a zero dimension', dataUrl(makePng(0, 180))],
     ['an oversized canvas', dataUrl(makePng(4000, 180))],
     ['a PNG above the size cap', dataUrl(Buffer.concat([PNG, Buffer.alloc(MAX_SIGNATURE_BYTES)]))],
@@ -120,6 +173,7 @@ describe('accept & sign', () => {
     expect(entry).toMatchObject({ action: 'quote.accepted', actor_type: 'client', actor_label: 'Jordan Lee, COO', ip: CLIENT_IP, created_at: NOW + 3_600_000 });
     expect(entry!.detail).toContain('$1,650.00');
     expect(entry!.detail).toContain(`sha256:${docHash}`);
+    expect(entry!.detail).toContain(`record ${detailOf(db, s).signature!.id}`);
   });
 
   it('accepts a typed signature without an image', async () => {
@@ -218,7 +272,8 @@ describe('accept & sign', () => {
     ['a drawn signature', { signatureData: '' }, 'signature_required'],
     ['a valid image', { signatureData: dataUrl(JPG) }, 'signature_invalid'],
     ['typed text for a typed signature', { kind: 'typed', typedSignature: ' ' }, 'signature_required'],
-    ['a sane signer name', { signerName: 'x'.repeat(101) }, 'invalid_input'],
+    ['a sane signer name', { signerName: 'x'.repeat(121) }, 'invalid_input'],
+    ['ink on the canvas', { signatureData: dataUrl(makePng(600, 180, { ink: false })) }, 'signature_required'],
   ] as const)('requires %s', async (_label, overrides, code) => {
     const s = await makeScenario(db);
     await expectCode(() => accept(db, s, overrides as never), code);
@@ -310,6 +365,24 @@ describe('request revision', () => {
     expect(mail).toMatchObject({ to_email: s.user.email });
     expect(mail!.body).toContain('Line one\nLine two');
     expect(detailOf(db, s).revisions[0]!.comment).toBe('Line one\nLine two');
+  });
+
+  it('keeps the whole comment in the audit trail', async () => {
+    const s = await makeScenario(db);
+    const comment = 'Please revise. '.repeat(133).trim();
+    expect(comment.length).toBeGreaterThan(1900);
+    ask(s, { comment });
+    expect(listEntityAudit(db, s.workspace.id, s.quoteId)[0]!.detail).toContain(comment);
+  });
+
+  it('refuses a request written against a version the client is no longer looking at', async () => {
+    const s = await makeScenario(db);
+    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ taxRate: '5' }), { now: NOW });
+    await expectCode(() => ask(s, { revision: 1 }), 'quote_changed');
+    expect(detailOf(db, s).quote.status).toBe('sent');
+    expect(count(db, 'quote_revisions')).toBe(0);
+    ask(s, { revision: 2 });
+    expect(detailOf(db, s).revisions[0]).toMatchObject({ quote_revision: 2 });
   });
 
   it('falls back to the client name when no author is given', async () => {

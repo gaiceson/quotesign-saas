@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { billingConfigured, billingPortalUrl, buildCheckoutPayload, createCheckout, creemApiBase, planForProduct, productForPlan, signCreemPayload, verifyCreemSignature } from '@/lib/billing/creem';
+import { billingConfigured, billingPortalUrl, buildCheckoutPayload, createCheckout, creemApiBase, creemWebhookSecret, planForProduct, productForPlan, signCreemPayload, verifyCreemSignature } from '@/lib/billing/creem';
 import { expectCode } from '../helpers';
 
 const ENV = {
   APP_URL: 'https://quotesign.aiautodeck.com/',
   BILLING_PROVIDER: 'creem',
   CREEM_API_KEY: 'creem_live_key',
+  CREEM_WEBHOOK_SECRET: 'unit-test-webhook-secret',
   CREEM_PRODUCT_PRO: 'prod_pro',
   CREEM_PRODUCT_BUSINESS: 'prod_biz',
 };
@@ -60,10 +61,37 @@ describe('api base & configuration', () => {
     expect(creemApiBase({ CREEM_API_BASE: 'https://mock.local/' })).toBe('https://mock.local');
   });
 
-  it('requires both the provider flag and an API key', () => {
+  it('is configured only when a payment can also be turned into a plan', () => {
     expect(billingConfigured(ENV)).toBe(true);
     expect(billingConfigured({ ...ENV, BILLING_PROVIDER: undefined })).toBe(false);
-    expect(billingConfigured({ ...ENV, CREEM_API_KEY: undefined })).toBe(false);
+    // Without any one of these a customer could pay and stay on Free.
+    for (const key of ['CREEM_API_KEY', 'CREEM_WEBHOOK_SECRET', 'CREEM_PRODUCT_PRO', 'CREEM_PRODUCT_BUSINESS']) {
+      expect(billingConfigured({ ...ENV, [key]: undefined }), key).toBe(false);
+      expect(billingConfigured({ ...ENV, [key]: '  ' }), key).toBe(false);
+    }
+    expect(billingConfigured({ ...ENV, CREEM_PRODUCT_BUSINESS: ENV.CREEM_PRODUCT_PRO })).toBe(false);
+  });
+
+  it('treats the .env.example placeholders as not configured', () => {
+    const example = {
+      ...ENV,
+      CREEM_API_KEY: 'replace-with-your-creem-api-key',
+      CREEM_WEBHOOK_SECRET: 'replace-with-your-creem-webhook-secret',
+      CREEM_PRODUCT_PRO: 'replace-with-your-creem-pro-product-id',
+      CREEM_PRODUCT_BUSINESS: 'replace-with-your-creem-business-product-id',
+    };
+    expect(billingConfigured(example)).toBe(false);
+    for (const key of ['CREEM_API_KEY', 'CREEM_WEBHOOK_SECRET', 'CREEM_PRODUCT_PRO', 'CREEM_PRODUCT_BUSINESS'] as const) expect(billingConfigured({ ...ENV, [key]: example[key] }), key).toBe(false);
+    expect(creemWebhookSecret(example)).toBe('');
+    expect(creemWebhookSecret(ENV)).toBe('unit-test-webhook-secret');
+    expect(productForPlan('pro', example)).toBeNull();
+    expect(planForProduct('replace-with-your-creem-pro-product-id', example)).toBeNull();
+  });
+
+  it('grants no plan for a product id that both plans share', async () => {
+    const same = { ...ENV, CREEM_PRODUCT_BUSINESS: 'prod_pro' };
+    expect(planForProduct('prod_pro', same)).toBeNull();
+    await expectCode(() => buildCheckoutPayload(INPUT, same), 'billing_not_configured');
   });
 
   it('exposes BILLING_PORTAL_URL only when it is a valid https URL', () => {
@@ -90,6 +118,8 @@ describe('checkout', () => {
     await expectCode(() => buildCheckoutPayload(INPUT, {}), 'billing_not_configured');
     await expectCode(() => buildCheckoutPayload(INPUT, { ...ENV, CREEM_PRODUCT_PRO: undefined }), 'billing_not_configured');
     await expectCode(() => buildCheckoutPayload(INPUT, { ...ENV, CREEM_API_KEY: undefined }), 'billing_not_configured');
+    await expectCode(() => buildCheckoutPayload(INPUT, { ...ENV, CREEM_WEBHOOK_SECRET: undefined }), 'billing_not_configured');
+    await expectCode(() => buildCheckoutPayload(INPUT, { ...ENV, CREEM_WEBHOOK_SECRET: 'replace-with-your-creem-webhook-secret' }), 'billing_not_configured');
   });
 
   it('POSTs to /v1/checkouts with the API key and returns checkout_url', async () => {

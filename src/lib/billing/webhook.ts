@@ -31,6 +31,14 @@ export type BillingOutcome =
 const GRANT = new Set(['checkout.completed', 'subscription.active', 'subscription.paid', 'subscription.trialing', 'subscription.update']);
 /** Events that end entitlement immediately. */
 const REVOKE = new Set(['subscription.expired', 'subscription.paused']);
+/** Outcomes caused by configuration or data that can be corrected; a redelivery is processed again. */
+const RETRYABLE: ReadonlySet<string> = new Set<BillingOutcome>(['ignored_unknown_workspace', 'ignored_unknown_product']);
+/**
+ * A paid plan stays valid for this long after the period Creem last confirmed.
+ * Every renewal pushes the date forward, so a subscription whose final
+ * cancellation / expiry webhook never arrives still ends on its own.
+ */
+export const RENEWAL_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
 function rec(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -56,14 +64,19 @@ export function isCreemEvent(v: unknown): v is CreemEvent {
   return Boolean(e && typeof e.id === 'string' && e.id && typeof e.eventType === 'string' && e.eventType);
 }
 
+/**
+ * A subscription belongs to the workspace it was first bound to. That binding
+ * wins over event metadata, so one subscription can never unlock a second
+ * workspace (the column is also UNIQUE).
+ */
 function findWorkspace(db: Db, obj: Record<string, unknown>, subscriptionId: string | null, customerId: string | null): WorkspaceRow | null {
+  if (subscriptionId) {
+    const ws = db.prepare('SELECT * FROM workspaces WHERE billing_subscription_id = ?').get(subscriptionId) as WorkspaceRow | undefined;
+    if (ws) return ws;
+  }
   const byMeta = metadataValue(obj, 'workspace_id');
   if (byMeta) {
     const ws = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(byMeta) as WorkspaceRow | undefined;
-    if (ws) return ws;
-  }
-  if (subscriptionId) {
-    const ws = db.prepare('SELECT * FROM workspaces WHERE billing_subscription_id = ?').get(subscriptionId) as WorkspaceRow | undefined;
     if (ws) return ws;
   }
   if (customerId) {
@@ -113,22 +126,36 @@ function decide(db: Db, event: CreemEvent, env: Env, now: number): { outcome: Bi
     if (type !== 'checkout.completed' && otherSubscription && hasLiveSubscription(ws, now)) return { outcome: 'ignored_other_subscription', workspaceId: ws.id };
     const plan = planForProduct(productId, env);
     if (!plan) return { outcome: 'ignored_unknown_product', workspaceId: ws.id };
+    // Paid through the confirmed period plus a grace window; null when Creem did not say.
+    const paidThrough = Number.isFinite(periodEnd) && periodEnd + RENEWAL_GRACE_MS > now ? periodEnd + RENEWAL_GRACE_MS : null;
     db.prepare(
-      `UPDATE workspaces SET plan = ?, plan_status = 'active', plan_expires_at = NULL, billing_event_at = ?,
+      `UPDATE workspaces SET plan = ?, plan_status = 'active', plan_expires_at = ?, billing_event_at = ?,
               billing_customer_id = COALESCE(?, billing_customer_id), billing_subscription_id = COALESCE(?, billing_subscription_id)
        WHERE id = ?`,
-    ).run(plan, eventAt, customerId, subscriptionId, ws.id);
+    ).run(plan, paidThrough, eventAt, customerId, subscriptionId, ws.id);
     if (ws.plan !== plan || ws.plan_status !== 'active') audit(`${ws.plan} → ${plan} (${type})`);
+    if (otherSubscription && hasLiveSubscription(ws, now)) {
+      // Two checkouts were completed for one workspace. The newer one wins; the older one keeps billing until it is cancelled.
+      audit(`subscription ${ws.billing_subscription_id} was replaced by ${subscriptionId} while still live; cancel or refund the old one in Creem`);
+      console.warn(`[quotesign:billing] workspace ${ws.id}: live subscription ${ws.billing_subscription_id} replaced by ${subscriptionId}; cancel the old one in Creem.`);
+    }
     return { outcome: 'plan_granted', workspaceId: ws.id };
   }
 
   // Everything below ends or winds down a subscription. Ignore it when it is about a
   // subscription other than the one currently backing this workspace (e.g. the old
-  // Pro subscription being cancelled right after an upgrade to Business).
-  if (otherSubscription) return { outcome: 'ignored_other_subscription', workspaceId: ws.id };
+  // Pro subscription being cancelled right after an upgrade to Business), or when the
+  // workspace is not backed by any subscription yet: a cancellation that overtakes its
+  // own payment event must not move the ordering clock and get that payment discarded.
+  if (subscriptionId && ws.billing_subscription_id !== subscriptionId) return { outcome: 'ignored_other_subscription', workspaceId: ws.id };
 
   if (type === 'subscription.scheduled_cancel') {
-    db.prepare(`UPDATE workspaces SET plan_status = 'canceling', billing_event_at = ? WHERE id = ?`).run(eventAt, ws.id);
+    // Keep the paid-through date: access ends then even if the final cancellation webhook is lost.
+    db.prepare(`UPDATE workspaces SET plan_status = 'canceling', plan_expires_at = COALESCE(?, plan_expires_at), billing_event_at = ? WHERE id = ?`).run(
+      Number.isFinite(periodEnd) ? periodEnd : null,
+      eventAt,
+      ws.id,
+    );
     return { outcome: 'cancel_scheduled', workspaceId: ws.id };
   }
 
@@ -149,13 +176,20 @@ function decide(db: Db, event: CreemEvent, env: Env, now: number): { outcome: Bi
  * Applies one verified Creem webhook. Idempotent: the event id is claimed in
  * `billing_events` inside the same transaction as the plan change, so a
  * redelivered event is a no-op and a crash mid-way leaves nothing half-applied.
+ * The exception is an event that was ignored for a correctable reason (unknown
+ * product id or workspace): resending it from Creem after fixing the
+ * configuration processes it again.
  */
 export function processBillingEvent(db: Db, event: CreemEvent, env: Env = process.env, now: number = Date.now()): BillingOutcome {
   return db
     .transaction((): BillingOutcome => {
-      if (db.prepare('SELECT 1 FROM billing_events WHERE id = ?').get(event.id)) return 'duplicate';
+      const prior = db.prepare('SELECT outcome FROM billing_events WHERE id = ?').get(event.id) as { outcome: string } | undefined;
+      if (prior && !RETRYABLE.has(prior.outcome)) return 'duplicate';
       const { outcome, workspaceId } = decide(db, event, env, now);
-      db.prepare('INSERT INTO billing_events (id, event_type, workspace_id, outcome, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+      db.prepare(
+        `INSERT INTO billing_events (id, event_type, workspace_id, outcome, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET workspace_id = excluded.workspace_id, outcome = excluded.outcome, created_at = excluded.created_at`,
+      ).run(
         event.id,
         event.eventType,
         workspaceId,

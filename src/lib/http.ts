@@ -32,6 +32,27 @@ export async function parseFormData(body: Uint8Array, contentType: string | null
   }
 }
 
+/**
+ * True for a state-changing request that a browser sent from another site.
+ * `Sec-Fetch-Site` is authoritative where present. Older browsers are checked
+ * by `Origin`; the client pages use `Referrer-Policy: no-referrer`, which makes
+ * browsers send `Origin: null` for same-origin form posts, so "null" proves nothing
+ * either way. Non-browser clients send neither header and are allowed through:
+ * they cannot ride on anybody's browser.
+ */
+export function isCrossSiteRequest(req: Request, appOrigin: string): boolean {
+  const site = req.headers.get('sec-fetch-site');
+  if (site) return site !== 'same-origin' && site !== 'none';
+  const origin = req.headers.get('origin');
+  if (!origin || origin === 'null') return false;
+  if (origin === appOrigin) return false;
+  try {
+    return new URL(origin).host !== (req.headers.get('x-forwarded-host') ?? req.headers.get('host'));
+  } catch {
+    return true;
+  }
+}
+
 /** 303 See Other with a same-origin relative Location (immune to Host/APP_URL mismatches). */
 export function seeOther(path: string): Response {
   return new Response(null, { status: 303, headers: { Location: path, 'Cache-Control': 'no-store' } });

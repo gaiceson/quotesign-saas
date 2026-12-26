@@ -21,7 +21,7 @@ export function SiteHeader({ d, locale, loggedIn }: { d: Dict; locale: Locale; l
       </a>
       <div className="wrap">
         <Logo />
-        <nav className="nav" aria-label="Primary">
+        <nav className="nav" aria-label={d.common.mainNav}>
           <Link href="/#features">{d.nav.features}</Link>
           <Link href="/#pricing">{d.nav.pricing}</Link>
           {loggedIn ? (
@@ -89,7 +89,7 @@ export function SiteFooter({ d, locale }: { d: Dict; locale: Locale }) {
   return (
     <footer className="site-footer">
       <div className="wrap">
-        <nav className="links" aria-label="Legal">
+        <nav className="links" aria-label={d.common.legalNav}>
           <LegalLinks d={d} />
         </nav>
         <BusinessInfo d={d} locale={locale} />

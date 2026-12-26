@@ -283,6 +283,15 @@ test.describe('quote flow', () => {
     await expect(portal.getByTestId('sign-error')).toHaveCount(0);
     expect(await portal.getByTestId('signature-data').inputValue()).toMatch(/^data:image\/png;base64,/);
     await expect(portal.getByTestId('accept-button')).toContainText('Accept & Sign · $1,650.00');
+
+    // A form on another website cannot sign on the client's behalf.
+    const forged = await portal.request.post(link.replace('/q/', '/api/q/') + '/sign', {
+      headers: { 'Sec-Fetch-Site': 'cross-site', Origin: 'https://evil.example' },
+      form: { revision: '1', signerName: 'Mallory', signatureKind: 'typed', typedSignature: 'Mallory', consent: 'on' },
+      maxRedirects: 0,
+    });
+    expect(forged.status()).toBe(403);
+
     await portal.getByTestId('accept-button').click();
 
     // ── Signed certificate ──
@@ -297,6 +306,8 @@ test.describe('quote flow', () => {
     await expect(portal.getByTestId('cert-integrity')).toHaveAttribute('data-intact', 'true');
     await expect(portal.getByTestId('cert-signature')).toHaveAttribute('data-kind', 'drawn');
     await expect(portal.getByTestId('cert-signature').locator('img')).toHaveAttribute('src', /^data:image\/png;base64,/);
+    // The stored signature is a picture the browser can actually draw.
+    expect(await portal.getByTestId('cert-signature').locator('img').evaluate((img: HTMLImageElement) => img.decode().then(() => img.naturalWidth))).toBeGreaterThan(100);
     await expect(portal.getByTestId('print-button')).toBeVisible();
     const hash = (await portal.getByTestId('cert-hash').textContent())!.trim();
     expect(hash).toMatch(/^[0-9a-f]{64}$/);
@@ -323,11 +334,13 @@ test.describe('quote flow', () => {
     await expect(page.locator('[data-testid="activity-row"][data-action="quote.viewed"]')).toContainText(CLIENT_IP);
     await expect(page.locator('[data-testid="activity-row"][data-action="quote.accepted"]')).toContainText('Jordan Lee, COO');
     await expect(page.getByRole('link', { name: 'Edit quote' })).toHaveCount(0);
+    const quoteUrl = page.url().split('?')[0]!;
 
     await page.goto('/dashboard/audit');
     const accepted = page.locator('[data-testid="audit-row"][data-action="quote.accepted"]');
     await expect(accepted).toContainText(`sha256:${hash}`);
     await expect(accepted).toContainText(CLIENT_IP);
+
     await expect(page.locator('[data-action="quote.viewed"]')).toHaveCount(1);
     await expect(page.locator('[data-action="quote.sent"]')).toHaveCount(1);
 
@@ -337,6 +350,27 @@ test.describe('quote flow', () => {
     await page.goto('/dashboard');
     await expect(page.getByTestId('stat-accepted')).toHaveText('1');
     await expect(page.getByTestId('accepted-value')).toHaveText('$1,650.00');
+
+    // ── The seller keeps the certificate, even after archiving the quote ──
+    await page.goto(quoteUrl);
+    await page.getByTestId('certificate-link').click();
+    await expect(page).toHaveURL(/\/dashboard\/quotes\/[\w-]+\/certificate$/);
+    await expect(page.getByTestId('cert-hash')).toHaveText(hash);
+    await expect(page.getByTestId('cert-integrity')).toHaveAttribute('data-intact', 'true');
+    const sellerCertificate = page.url();
+    await page.goBack();
+    await page.getByRole('button', { name: 'Archive' }).click();
+    await expect(page.getByTestId('flash-ok')).toContainText('Quote archived');
+    await expect((await asClient(browser, link)).getByTestId('portal-invalid')).toBeVisible();
+    expect((await portal.request.get(`${link}/certificate`)).status()).toBe(404);
+    await page.getByTestId('certificate-link').click();
+    await expect(page).toHaveURL(sellerCertificate);
+    await expect(page.getByTestId('cert-signer')).toHaveText('Jordan Lee');
+    // Another workspace cannot open it.
+    const stranger = await (await browser.newContext()).newPage();
+    await signup(stranger);
+    expect((await stranger.request.get(sellerCertificate)).status()).toBe(404);
+    await stranger.context().close();
   });
 
   test('Business: client toggles optional add-ons, the total updates live, and the choice is signed', async ({ page, browser, request }) => {
@@ -404,7 +438,9 @@ test.describe('quote flow', () => {
     const csv = await page.request.get('/api/export/quotes');
     expect(csv.status()).toBe(200);
     expect(csv.headers()['content-type']).toContain('text/csv');
-    expect(await csv.text()).toContain('Q-0001,Brand site,accepted,Jordan Lee,Acme Inc.,jordan@acme.example,USD,1650.00');
+    const csvText = await csv.text();
+    expect(csvText.replace(/^\uFEFF/, '').split(/\r?\n/)[0]).toBe('Number,Title,Status,Client,Company,Email,Currency,Total,Tax %,Valid until,Views,First viewed (UTC),Sent (UTC),Accepted (UTC),Created (UTC),Archived');
+    expect(csvText).toContain('Q-0001,Brand site,accepted,Jordan Lee,Acme Inc.,jordan@acme.example,USD,1650.00');
     const audit = await page.request.get('/api/export/audit');
     expect(audit.status()).toBe(200);
     expect(await audit.text()).toContain('quote.accepted');

@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Db } from './db';
+import { secretEnv } from './env';
 
 /** SHA-256 hex. Session tokens are only ever persisted in this form. */
 export function sha256Hex(input: string | Buffer): string {
@@ -12,7 +13,8 @@ export function sha256Hex(input: string | Buffer): string {
  * app never runs with a guessable default.
  */
 export function getSecret(db: Db, env: Record<string, string | undefined> = process.env): string {
-  const fromEnv = env.APP_SECRET ?? '';
+  // A placeholder copied from .env.example is public, so it is never used as the signing key.
+  const fromEnv = secretEnv('APP_SECRET', env);
   if (fromEnv.length >= 32) return fromEnv;
   const row = db.prepare(`SELECT value FROM app_meta WHERE key = 'secret'`).get() as { value: string } | undefined;
   if (row) return row.value;

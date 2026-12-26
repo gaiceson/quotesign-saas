@@ -1,15 +1,24 @@
-import { listAudit, type AuditAction } from '@/lib/audit';
+import Link from 'next/link';
+import { countAudit, listAudit, type AuditAction } from '@/lib/audit';
+import type { SearchParams } from '@/components/Flash';
 import { requireAuth } from '@/lib/auth/current';
 import { getDb } from '@/lib/db';
 import { formatDateTime } from '@/lib/i18n';
 import { getI18n } from '@/lib/i18n/server';
 import { limitsFor } from '@/lib/plans';
 
-export default async function AuditPage() {
+const PAGE_SIZE = 100;
+
+export default async function AuditPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const { workspace } = await requireAuth();
   const { d } = await getI18n();
   const t = d.audit;
-  const rows = listAudit(getDb(), workspace.id, 200);
+  const db = getDb();
+  const total = countAudit(db, workspace.id);
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const requested = Number((await searchParams).page);
+  const page = Number.isInteger(requested) && requested >= 1 ? Math.min(requested, pages) : 1;
+  const rows = listAudit(db, workspace.id, PAGE_SIZE, (page - 1) * PAGE_SIZE);
   const canExport = limitsFor(workspace).auditExport;
 
   return (
@@ -64,6 +73,15 @@ export default async function AuditPage() {
               </tbody>
             </table>
           </div>
+        )}
+        {pages > 1 && (
+          <nav className="row between" style={{ marginTop: 14 }} aria-label={t.title} data-testid="audit-pages">
+            {page > 1 ? <Link href={`/dashboard/audit?page=${page - 1}`}>{t.newer}</Link> : <span />}
+            <span className="small muted">
+              {page} / {pages}
+            </span>
+            {page < pages ? <Link href={`/dashboard/audit?page=${page + 1}`}>{t.older}</Link> : <span />}
+          </nav>
         )}
       </section>
     </div>

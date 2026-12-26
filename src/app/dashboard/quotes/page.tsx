@@ -15,7 +15,8 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
   const params = await searchParams;
   const filter: QuoteFilter = QUOTE_FILTERS.find((f) => f === params.status) ?? 'all';
   const db = getDb();
-  const rows = listQuotes(db, workspace.id, filter);
+  const LIST_LIMIT = 500;
+  const rows = listQuotes(db, workspace.id, filter, undefined, LIST_LIMIT);
   const limits = limitsFor(workspace);
   const label = (f: QuoteFilter) => (f === 'all' ? t.filterAll : f === 'archived' ? t.filterArchived : d.status[f]);
 
@@ -97,6 +98,7 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
                 ))}
               </tbody>
             </table>
+            {rows.length === LIST_LIMIT && <p className="small muted">{t.capped}</p>}
           </div>
         )}
       </section>
