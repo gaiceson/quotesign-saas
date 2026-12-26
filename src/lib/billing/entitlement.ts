@@ -17,6 +17,11 @@ export type SubscriptionState = 'active' | 'canceling' | 'canceled' | 'paused' |
  * Ledger row for one Creem subscription, as of the last time Creem was asked about it (`event_at`).
  * `workspace_id` is its owner and never changes once known. `paid_through` is until when it gives
  * its `plan`; null when it gives none.
+ *
+ * `lookup_seq` orders the answers Creem gave (see `nextSeq`), `checked_at` is when it was last asked,
+ * whatever came of it. `unresolved` says why the last answer settled nothing: Creem did not know the
+ * subscription (`missing`) or it is on a product that is not configured (`product`). `pending_plan`
+ * is an upgrade that was asked for and that Creem's record has not shown yet.
  */
 export interface SubscriptionRow {
   id: string;
@@ -27,6 +32,11 @@ export interface SubscriptionRow {
   period_end: number | null;
   paid_through: number | null;
   created_at: number;
+  lookup_seq: number;
+  checked_at: number | null;
+  unresolved: 'missing' | 'product' | null;
+  pending_plan: PaidTier | null;
+  pending_since: number | null;
 }
 
 const RANK: Record<PaidTier, number> = { pro: 1, business: 2 };
@@ -45,16 +55,25 @@ export function entitles(sub: SubscriptionRow, now: number): boolean {
   return sub.plan !== null && sub.paid_through !== null && sub.paid_through > now && (sub.state === 'active' || sub.state === 'canceling' || sub.state === 'canceled');
 }
 
+/** Which of two subscriptions that give a plan gives more: the higher plan, then one that keeps renewing, then the one paid for longest. */
+function better(a: SubscriptionRow, b: SubscriptionRow): number {
+  return RANK[b.plan!] - RANK[a.plan!] || Number(b.state === 'active') - Number(a.state === 'active') || b.paid_through! - a.paid_through! || a.id.localeCompare(b.id);
+}
+
 /**
- * Subscriptions the workspace is paying for next to the one it runs on: both keep renewing. QuoteSign
- * never cancels anything at Creem by itself; these are shown to the owner, who cancels the one they
- * do not want in the customer portal.
+ * Renewing subscriptions the workspace is charged for beyond the one it needs: a workspace needs one
+ * that renews, and every further one is paid for nothing. Which one counts as needed: the one the
+ * workspace runs on if that renews, else the best of them (it takes over when the current one, which
+ * is ending, has run out). QuoteSign never cancels anything at Creem by itself; these are shown to the
+ * owner, who cancels what they do not want in the customer portal.
  */
 export function duplicateSubscriptions(db: Db, ws: Pick<WorkspaceRow, 'id' | 'billing_subscription_id'>, now: number = Date.now()): SubscriptionRow[] {
-  const all = subscriptionsOf(db, ws.id);
-  const current = all.find((s) => s.id === ws.billing_subscription_id);
-  if (!current || current.state !== 'active' || !entitles(current, now)) return [];
-  return all.filter((s) => s.id !== current.id && s.state === 'active' && entitles(s, now));
+  const renewing = subscriptionsOf(db, ws.id)
+    .filter((s) => s.state === 'active' && entitles(s, now))
+    .sort(better);
+  if (renewing.length < 2) return [];
+  const needed = renewing.find((s) => s.id === ws.billing_subscription_id) ?? renewing[0]!;
+  return renewing.filter((s) => s !== needed);
 }
 
 /** Ids of the workspace's subscriptions that are paid up and keep renewing. More than one means it is paying twice. */
@@ -79,9 +98,7 @@ export function refreshEntitlement(db: Db, workspaceId: string, now: number = Da
   const subs = subscriptionsOf(db, workspaceId);
   if (subs.length === 0) return ws;
 
-  const best = subs
-    .filter((s) => entitles(s, now))
-    .sort((a, b) => RANK[b.plan!] - RANK[a.plan!] || Number(b.state === 'active') - Number(a.state === 'active') || b.paid_through! - a.paid_through! || a.id.localeCompare(b.id))[0];
+  const best = subs.filter((s) => entitles(s, now)).sort(better)[0];
   // With nothing giving a plan, the workspace stays attached to the subscription most likely to matter
   // next: one that is not over, most recently heard about.
   const last = subs.slice().sort((a, b) => Number(b.state !== 'canceled') - Number(a.state !== 'canceled') || b.event_at - a.event_at || a.id.localeCompare(b.id))[0]!;
@@ -107,7 +124,7 @@ export function refreshEntitlement(db: Db, workspaceId: string, now: number = Da
   else if (changed && next.plan !== 'free' && (ws.plan_status !== next.status || ws.billing_subscription_id !== next.sub)) audit(`${next.plan} (subscription ${next.sub}: ${next.status}${until})`);
 
   const extras = duplicateSubscriptions(db, { id: ws.id, billing_subscription_id: next.sub }, now);
-  if (renewingBefore && extras.length > 0 && [next.sub, ...extras.map((s) => s.id)].some((id) => !renewingBefore.has(id))) {
+  if (renewingBefore && extras.length > 0 && [...renewingSubscriptions(db, ws.id, now)].some((id) => !renewingBefore.has(id))) {
     const list = extras.map((s) => `${s.id} (${s.plan})`).join(', ');
     audit(`also paying for ${list} while running on subscription ${next.sub} (${next.plan}); cancel what is not wanted in the customer portal`);
     console.warn(`[quotesign:billing] workspace ${ws.id} pays for several subscriptions: ${next.sub} (in use), ${list}`);

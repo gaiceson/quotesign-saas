@@ -382,4 +382,65 @@ export const MIGRATIONS: Migration[] = [
          AND COALESCE((SELECT r.recipient_gen FROM quote_revisions r WHERE r.quote_id = quotes.id ORDER BY r.id DESC LIMIT 1), -1) <> quotes.recipient_gen
     `);
   },
+
+  // 6 ── billing: order of Creem's answers, retry bookkeeping, upgrades awaiting confirmation; first-release links of signed quotes
+  (db) => {
+    const now = Date.now();
+    addColumn(db, 'billing_subscriptions', 'lookup_seq', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn(db, 'billing_subscriptions', 'checked_at', 'INTEGER');
+    addColumn(db, 'billing_subscriptions', 'unresolved', 'TEXT');
+    addColumn(db, 'billing_subscriptions', 'pending_plan', 'TEXT');
+    addColumn(db, 'billing_subscriptions', 'pending_since', 'INTEGER');
+    // What an event needs to be retried is kept apart from its payload, which is stored cut off at 100 kB.
+    addColumn(db, 'billing_events', 'subscription_id', 'TEXT');
+    addColumn(db, 'billing_events', 'workspace_hint', 'TEXT');
+    addColumn(db, 'billing_events', 'attempted_at', 'INTEGER');
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_billing_events_subscription ON billing_events(subscription_id, outcome)`);
+    const record = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+    const idOf = (v: unknown): string | null => (typeof v === 'string' && v ? v : typeof record(v)?.id === 'string' && record(v)!.id ? (record(v)!.id as string) : null);
+    const fill = db.prepare('UPDATE billing_events SET subscription_id = ?, workspace_hint = ?, outcome = ? WHERE id = ?');
+    const events = db.prepare('SELECT id, outcome, payload FROM billing_events WHERE subscription_id IS NULL').all() as { id: string; outcome: string; payload: string }[];
+    for (const row of events) {
+      let object: Record<string, unknown> | null = null;
+      try {
+        object = record(record(JSON.parse(row.payload))?.object);
+      } catch {
+        // Stored cut off: nothing can be read from it.
+      }
+      if (!object) continue;
+      const subscriptionId = object.object === 'subscription' ? idOf(object.id) : idOf(object.subscription);
+      if (!subscriptionId) continue;
+      let hint: string | null = null;
+      for (const holder of [object, record(object.subscription), record(object.order)]) {
+        const v = record(holder?.metadata)?.workspace_id;
+        if (!hint && typeof v === 'string' && v) hint = v;
+      }
+      // "Creem does not know this subscription" used to be final; it is asked about again now.
+      fill.run(subscriptionId, hint, row.outcome === 'ignored_unknown_subscription' ? 'pending' : row.outcome, row.id);
+    }
+
+    // Migration 5 gave open quotes that were edited after sending a new link. A quote that was signed
+    // after such an edit has the same history: whoever held the link before the client was changed can
+    // still open the signed copy. It gets a new link too; the signature and the signed document are untouched.
+    const exposed = db
+      .prepare(
+        `SELECT q.id, q.workspace_id, q.number FROM quotes q
+          WHERE q.status = 'accepted'
+            AND (SELECT a.action FROM audit_logs a
+                  WHERE a.entity_type = 'quote' AND a.entity_id = q.id AND a.action IN ('quote.updated','quote.link_regenerated','quote.recipient_changed')
+                    AND a.id > (SELECT MIN(s.id) FROM audit_logs s WHERE s.entity_type = 'quote' AND s.entity_id = q.id AND s.action = 'quote.sent')
+                  ORDER BY a.id DESC LIMIT 1) = 'quote.updated'`,
+      )
+      .all() as { id: string; workspace_id: string; number: string }[];
+    const rotate = db.prepare('UPDATE quotes SET token_version = token_version + 1 WHERE id = ?');
+    const note = db.prepare(
+      `INSERT INTO audit_logs (workspace_id, actor_type, actor_label, action, entity_type, entity_id, detail, created_at)
+       VALUES (?, 'system', 'QuoteSign', 'quote.link_regenerated', 'quote', ?, ?, ?)`,
+    );
+    for (const quote of exposed) {
+      rotate.run(quote.id);
+      note.run(quote.workspace_id, quote.id, `${quote.number} · upgrade: edited after it was sent by a version that kept the old link; the link to the signed copy was replaced, share the certificate from the quote's page`, now);
+    }
+    if (exposed.length > 0) console.warn(`[quotesign:migrate] ${exposed.length} signed quote(s) edited after sending got a new link; share their certificates again (see each quote's activity)`);
+  },
 ];

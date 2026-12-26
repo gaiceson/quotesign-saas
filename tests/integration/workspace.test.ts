@@ -108,6 +108,20 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
     expect(readLogo(reload(db, t).workspace)!.bytes.equals(PNG)).toBe(true);
   });
 
+  it('removes the uploaded file again when the change cannot be saved', async () => {
+    const t = await makeTenant(db, { plan: 'business' });
+    const stored = () => fs.readdirSync(path.join(uploadRoot(), t.workspace.id)).map((name) => `${t.workspace.id}/${name}`);
+    await updateBranding(db, t.workspace, t.actor, { color: '', logo: PNG });
+    const before = reload(db, t).workspace.brand_logo_key;
+    // The new file is on disk by the time the database refuses the change.
+    db.exec(`CREATE TRIGGER refuse_logo BEFORE UPDATE OF brand_logo_key ON workspaces BEGIN SELECT RAISE(ABORT, 'database refused'); END`);
+    await expect(updateBranding(db, reload(db, t).workspace, t.actor, { color: '#112233', logo: JPG })).rejects.toThrow('database refused');
+    db.exec('DROP TRIGGER refuse_logo');
+    expect(stored()).toEqual([before]);
+    expect(reload(db, t).workspace).toMatchObject({ brand_logo_key: before, brand_color: null });
+    expect(readLogo(reload(db, t).workspace)!.bytes.equals(PNG)).toBe(true);
+  });
+
   it('removes the logo on request and hides branding after a downgrade', async () => {
     const t = await makeTenant(db, { plan: 'business' });
     await updateBranding(db, t.workspace, t.actor, { color: '#aabbcc', logo: PNG });

@@ -94,6 +94,7 @@ function releasedV1(extraDdl = '', duplicates = true): Db {
   return db;
 }
 
+const LEDGER_COLUMNS = ['id', 'workspace_id', 'state', 'event_at', 'period_end', 'created_at', 'plan', 'paid_through', 'lookup_seq', 'checked_at', 'unresolved', 'pending_plan', 'pending_since'];
 const columns = (db: Db, table: string) => (db.pragma(`table_info(${table})`) as { name: string }[]).map((c) => c.name);
 type Mail = { id: number; workspace_id: string; template: string; status: string; error: string | null; body: string; quote_id: string | null; recipient_gen: number | null };
 const outbox = (db: Db) => db.prepare('SELECT id, workspace_id, template, status, error, body, quote_id, recipient_gen FROM email_outbox ORDER BY id').all() as Mail[];
@@ -143,7 +144,7 @@ describe('upgrading a database created by the first release', () => {
     expect(columns(db, 'quotes')).toContain('recipient_gen');
     expect(columns(db, 'quote_revisions')).toContain('recipient_gen');
     expect(columns(db, 'email_outbox')).toEqual(expect.arrayContaining(['quote_id', 'recipient_gen']));
-    expect(columns(db, 'billing_subscriptions')).toEqual(['id', 'workspace_id', 'state', 'event_at', 'period_end', 'created_at', 'plan', 'paid_through']);
+    expect(columns(db, 'billing_subscriptions')).toEqual(LEDGER_COLUMNS);
     expect(db.prepare('SELECT recipient_gen, status, title FROM quotes WHERE id = ?').get(QUOTE2)).toEqual({ recipient_gen: 1, status: 'revision_requested', title: 'Website redesign' });
     expect(db.pragma('foreign_key_check')).toEqual([]);
     expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
@@ -249,6 +250,62 @@ describe('upgrading a database created by the first release', () => {
     // Edited after sending, but already given a new link since: left alone.
     expect(resolveQuote(db, signQuoteToken(secret, QUOTE3, 2))!.quote).toMatchObject({ id: QUOTE3, token_version: 2, recipient_gen: 1, status: 'viewed', view_count: 3 });
     expect(resolveQuote(db, signQuoteToken(secret, QUOTE3, 1))).toBeNull();
+  });
+
+  it('replaces the link to a signed quote that was edited after it was sent, and leaves the signed document alone', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const db = releasedV1();
+    const secret = getSecret(db);
+    const quote = db.prepare(
+      `INSERT INTO quotes (id, workspace_id, number, title, client_name, client_company, client_email, currency, valid_until, status, sent_at, accepted_at, created_at, updated_at)
+       VALUES (?, 'ws_a', ?, 'Signed work', ?, 'Acme Inc.', ?, 'USD', '2027-04-09', 'accepted', ?, ?, ?, ?)`,
+    );
+    const audit = db.prepare(`INSERT INTO audit_logs (workspace_id, actor_type, actor_label, action, entity_type, entity_id, detail, created_at) VALUES ('ws_a', 'user', 'owner@alpha.example', ?, 'quote', ?, '', ?)`);
+    // Sent to Erin, re-addressed to Frank (the first release kept the link), signed by Frank.
+    const SIGNED = 'u'.repeat(22);
+    quote.run(SIGNED, 'Q-0004', 'Frank', 'frank@acme.example', T0, T0 + 9000, T0, T0 + 9000);
+    audit.run('quote.sent', SIGNED, T0);
+    audit.run('quote.updated', SIGNED, T0 + 5000);
+    audit.run('quote.accepted', SIGNED, T0 + 9000);
+    // Sent to Gina and signed by her, never edited in between.
+    const UNTOUCHED = 'v'.repeat(22);
+    quote.run(UNTOUCHED, 'Q-0005', 'Gina', 'gina@acme.example', T0, T0 + 9000, T0, T0 + 9000);
+    audit.run('quote.sent', UNTOUCHED, T0);
+    audit.run('quote.accepted', UNTOUCHED, T0 + 9000);
+    const before = db.prepare('SELECT status, accepted_at, revision, client_name, updated_at FROM quotes WHERE id = ?').get(SIGNED);
+
+    migrate(db);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('1 signed quote(s) edited after sending got a new link'))).toBe(true);
+    warn.mockRestore();
+    // Erin's link no longer opens what Frank signed; the current link does.
+    expect(resolveQuote(db, signQuoteToken(secret, SIGNED, 1))).toBeNull();
+    expect(resolveQuote(db, signQuoteToken(secret, SIGNED, 2))!.quote).toMatchObject({ id: SIGNED, status: 'accepted', recipient_gen: 1 });
+    expect(db.prepare('SELECT status, accepted_at, revision, client_name, updated_at FROM quotes WHERE id = ?').get(SIGNED)).toEqual(before);
+    expect(listAudit(db, 'ws_a').find((a) => a.entity_id === SIGNED && a.action === 'quote.link_regenerated')).toMatchObject({
+      actor_type: 'system',
+      detail: "Q-0004 · upgrade: edited after it was sent by a version that kept the old link; the link to the signed copy was replaced, share the certificate from the quote's page",
+    });
+    expect(resolveQuote(db, signQuoteToken(secret, UNTOUCHED, 1))!.quote).toMatchObject({ id: UNTOUCHED, token_version: 1 });
+  });
+
+  it('keeps what is needed to retry a billing event apart from its stored copy', () => {
+    const db = releasedV1();
+    const add = db.prepare(`INSERT INTO billing_events (id, event_type, workspace_id, outcome, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)`);
+    const subscription = { id: 'sub_c', object: 'subscription', metadata: { workspace_id: 'ws_c' } };
+    add.run('evt_a', 'subscription.paid', 'ws_c', 'plan_granted', JSON.stringify({ id: 'evt_a', eventType: 'subscription.paid', object: subscription }), T0);
+    add.run('evt_b', 'checkout.completed', null, 'ignored_unknown_subscription', JSON.stringify({ id: 'evt_b', eventType: 'checkout.completed', object: { id: 'ch_1', object: 'checkout', subscription: { id: 'sub_new' }, metadata: { workspace_id: 'ws_d' } } }), T0);
+    add.run('evt_c', 'refund.created', null, 'recorded', JSON.stringify({ id: 'evt_c', eventType: 'refund.created', object: { id: 'ref_1', object: 'refund' } }), T0);
+    add.run('evt_d', 'subscription.paid', null, 'pending', JSON.stringify({ id: 'evt_d', eventType: 'subscription.paid', object: subscription }).slice(0, 60), T0);
+    upgraded(db);
+    expect(db.prepare('SELECT id, outcome, subscription_id, workspace_hint, attempted_at FROM billing_events ORDER BY id').all()).toEqual([
+      { id: 'evt_a', outcome: 'plan_granted', subscription_id: 'sub_c', workspace_hint: 'ws_c', attempted_at: null },
+      // "Creem does not know it" is no longer the last word: it is asked about again.
+      { id: 'evt_b', outcome: 'pending', subscription_id: 'sub_new', workspace_hint: 'ws_d', attempted_at: null },
+      { id: 'evt_c', outcome: 'recorded', subscription_id: null, workspace_hint: null, attempted_at: null },
+      // Stored cut off by the earlier version: nothing can be recovered from it.
+      { id: 'evt_d', outcome: 'pending', subscription_id: null, workspace_hint: null, attempted_at: null },
+    ]);
+    expect(db.prepare('SELECT lookup_seq, checked_at, unresolved, pending_plan FROM billing_subscriptions WHERE id = ?').get('sub_c')).toEqual({ lookup_seq: 0, checked_at: null, unresolved: null, pending_plan: null });
   });
 
   it('takes client links out of the outbox and sends nothing that was written for another time', async () => {
@@ -410,7 +467,7 @@ describe('upgrading a database created by the first release', () => {
     migrate(db);
     warn.mockRestore();
     expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length);
-    expect(columns(db, 'billing_subscriptions')).toEqual(['id', 'workspace_id', 'state', 'event_at', 'period_end', 'created_at', 'plan', 'paid_through']);
+    expect(columns(db, 'billing_subscriptions')).toEqual(LEDGER_COLUMNS);
     // An ordinary record again, worth nothing until Creem is asked about it; the workspace's plan is untouched by it.
     expect(db.prepare(`SELECT state, plan, paid_through FROM billing_subscriptions WHERE id = 'sub_old'`).get()).toEqual({ state: 'active', plan: null, paid_through: null });
     refreshEntitlement(db, 'ws_c', NOW);

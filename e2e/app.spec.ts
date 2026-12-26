@@ -656,6 +656,18 @@ test.describe('plans and billing', () => {
     await page.goto('/dashboard/settings');
     await expect(page.getByTestId('branding-form')).toBeVisible();
 
+    // An upgrade of the running subscription that Creem does not confirm (the stand-in answers 503): the
+    // page says it is being confirmed and does not offer to send it again; whom to write to is always there.
+    await page.goto('/dashboard/billing');
+    await expect(page.getByTestId('pending-upgrade')).toHaveCount(0);
+    await expect(page.getByTestId('billing-help').getByRole('link')).toHaveAttribute('href', /^mailto:/);
+    await page.getByRole('button', { name: 'Upgrade to Business' }).click();
+    await expect(page.getByTestId('flash-error')).toBeVisible();
+    await expect(page.getByTestId('current-plan')).toHaveText('Pro');
+    await expect(page.getByTestId('pending-upgrade')).toContainText('Your upgrade is being confirmed');
+    await expect(page.getByTestId('pending-upgrade')).toContainText('Business');
+    await expect(page.getByRole('button', { name: 'Upgrade to Business' })).toBeDisabled();
+
     // A second subscription is paid for the same workspace: it runs on the higher plan, nothing is
     // cancelled behind the customer's back, and the billing page says that two are being charged.
     await page.goto('/dashboard/billing');

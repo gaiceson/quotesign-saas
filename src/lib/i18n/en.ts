@@ -38,7 +38,9 @@ const errors: Record<ErrorCode, string> = {
   billing_not_configured: 'Online payments are not configured yet. Please contact support.',
   billing_failed: 'We could not start the checkout. Please try again in a moment.',
   billing_recover:
-    'Your previous subscription is not over yet: a payment is overdue or it is paused. Update the payment method or cancel it under “Manage subscription”, then try again. Nothing was charged.',
+    'Your previous subscription is not over yet: a payment is overdue or it is paused. Update the payment method or cancel it under “Manage subscription”, then try again — or write to us at the address on this page. Nothing was charged.',
+  billing_unresolved:
+    'We could not confirm the state of a subscription or payment that is already on record for this workspace, so nothing new was sold. Please try again in a few minutes; if this keeps happening, write to us at the address on this page. Nothing was charged.',
   color_invalid: 'Enter a colour as a 6-digit hex code, e.g. #2563eb.',
   logo_invalid: 'The logo must be a valid PNG or JPG, no larger than 1 MB and 2000 × 2000 pixels.',
   unknown: 'Something went wrong. Please try again.',
@@ -365,7 +367,10 @@ export const en = {
     manageHint: 'Update your payment method, download invoices or cancel in the customer portal.',
     notConfigured: 'Online payments are not configured on this server yet.',
     duplicateTitle: 'You are paying for more than one subscription',
-    duplicateHint: 'Your workspace runs on the subscription shown above. These are also active and are still being charged. Cancel the one you do not want in the customer portal, or write to us for a refund:',
+    duplicateHint: 'A workspace needs only one subscription. These are renewing in addition to it and are still being charged. Cancel what you do not want in the customer portal, or write to us for a refund:',
+    pendingTitle: 'Your upgrade is being confirmed',
+    pendingHint: 'The upgrade to {plan} was sent to our payment provider and will show here as soon as it is confirmed — reload this page in a moment. If it still does not show after a few minutes, write to us:',
+    help: 'Questions about a payment or a subscription? Write to',
     legal: 'By subscribing you agree to our',
   },
   settings: {

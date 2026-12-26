@@ -4,7 +4,7 @@ import { setDbForTests, type Db } from '@/lib/db';
 import { listAudit } from '@/lib/audit';
 import { signCreemPayload } from '@/lib/billing/creem';
 import { duplicateSubscriptions } from '@/lib/billing/entitlement';
-import { handleBillingEvent, hasLiveSubscription, isCreemEvent, RENEWAL_GRACE_MS, runBillingMaintenance, startPlanChange, type CreemEvent } from '@/lib/billing/webhook';
+import { confirmPendingUpgrade, handleBillingEvent, hasLiveSubscription, isCreemEvent, PENDING_UPGRADE_MS, RENEWAL_GRACE_MS, runBillingMaintenance, startPlanChange, type CreemEvent } from '@/lib/billing/webhook';
 import { effectivePlan, limitsFor } from '@/lib/plans';
 import { getWorkspace } from '@/lib/services/auth';
 import type { WorkspaceRow } from '@/lib/types';
@@ -85,7 +85,25 @@ const calls = () => api.mock.calls.map((c) => `${(c[1] as RequestInit | undefine
 const lookups = (...ids: string[]) => ids.map((id) => `GET /v1/subscriptions?subscription_id=${id}`);
 type Ledger = { workspace_id: string | null; state: string; plan: string | null; event_at: number; period_end: number | null; paid_through: number | null };
 const ledger = (id = 'sub_1') => db.prepare('SELECT workspace_id, state, plan, event_at, period_end, paid_through FROM billing_subscriptions WHERE id = ?').get(id) as Ledger | undefined;
+type Upkeep = { lookup_seq: number; checked_at: number | null; unresolved: string | null; pending_plan: string | null; pending_since: number | null };
+const upkeep = (id = 'sub_1') => db.prepare('SELECT lookup_seq, checked_at, unresolved, pending_plan, pending_since FROM billing_subscriptions WHERE id = ?').get(id) as Upkeep | undefined;
+const events = () => db.prepare('SELECT event_type, outcome, workspace_id FROM billing_events ORDER BY rowid').all() as { event_type: string; outcome: string; workspace_id: string | null }[];
 const audit = () => listAudit(db, t.workspace.id).filter((a) => a.action === 'billing.plan_changed');
+/** Lets everything that is ready to run, run. */
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+/**
+ * Creem's API with slow answers: what it says is fixed at the moment it is asked, and the answer
+ * arrives only when the test releases it (oldest first).
+ */
+function slowCreem() {
+  const held: (() => void)[] = [];
+  const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+    const res = await api(url, init);
+    await new Promise<void>((resolve) => held.push(resolve));
+    return res;
+  });
+  return { fetchImpl: fetchImpl as unknown as typeof fetch, release: () => held.shift()?.(), onTheWay: () => held.length };
+}
 const quiet = () => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -174,16 +192,55 @@ describe('the plan is what Creem says the subscription is', () => {
     expect(ws().plan).toBe('free');
   });
 
-  it('concludes nothing from a subscription Creem’s API does not know', async () => {
+  it('concludes nothing from a subscription Creem’s API does not know, and keeps the event until it does', async () => {
     await sell();
     delete creem.sub_1;
     const e = event();
-    expect(await deliver(e)).toBe('ignored_unknown_subscription');
+    expect(await deliver(e)).toBe('pending');
     expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active' });
-    expect(ledger()).toMatchObject({ state: 'active' });
+    expect(ledger()).toMatchObject({ state: 'active', paid_through: END + GRACE });
+    expect(upkeep()).toMatchObject({ unresolved: 'missing' });
+    expect(events()[1]).toMatchObject({ outcome: 'pending', workspace_id: t.workspace.id });
     // Sent again once Creem knows it, the same event is processed.
     creem.sub_1 = { status: 'canceled', periodEnd: NOW - DAY };
     expect(await deliver(e, NOW + 1000)).toBe('plan_revoked');
+    expect(upkeep()).toMatchObject({ unresolved: null });
+    expect(events()[1]).toMatchObject({ outcome: 'plan_revoked' });
+  });
+
+  it('keeps a first checkout that Creem’s API does not show yet, and grants the plan when it does', async () => {
+    expect(await deliver(event('checkout.completed'))).toBe('pending');
+    expect(ledger()).toBeUndefined();
+    expect(ws().plan).toBe('free');
+    expect(events()).toEqual([{ event_type: 'checkout.completed', outcome: 'pending', workspace_id: t.workspace.id }]);
+    // Nobody delivers it again; the daily job asks.
+    creem.sub_1 = { status: 'active' };
+    expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + DAY)).toEqual({ events: 1, subscriptions: 0 });
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', billing_subscription_id: 'sub_1' });
+    expect(events()).toEqual([{ event_type: 'checkout.completed', outcome: 'plan_granted', workspace_id: t.workspace.id }]);
+  });
+
+  it('records the end of a subscription also when its product is no longer one of the plans', async () => {
+    await sell();
+    creem.sub_1 = { status: 'canceled', product: 'prod_retired', periodEnd: NOW - DAY };
+    expect(await deliver(event('subscription.canceled'), NOW + 1000)).toBe('recorded');
+    expect(ledger()).toMatchObject({ state: 'canceled', plan: 'pro', paid_through: NOW - DAY });
+    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled' });
+  });
+
+  it('decides nothing about one of its own subscriptions that is on a product it is not configured for', async () => {
+    quiet();
+    await sell();
+    creem.sub_1 = { status: 'active', product: 'prod_typo' };
+    expect(await deliver(event('subscription.update'), NOW + 1000)).toBe('pending');
+    // Neither taken away nor believed: what was known stands until the configuration is put right.
+    expect(ledger()).toMatchObject({ state: 'active', plan: 'pro', paid_through: END + GRACE });
+    expect(upkeep()).toMatchObject({ unresolved: 'product' });
+    expect(ws().plan).toBe('pro');
+    const fixed = { ...API_ENV, CREEM_PRODUCT_BUSINESS: 'prod_typo' };
+    expect(await runBillingMaintenance(db, fixed, api as unknown as typeof fetch, NOW + DAY)).toEqual({ events: 1, subscriptions: 0 });
+    expect(ws().plan).toBe('business');
+    expect(upkeep()).toMatchObject({ unresolved: null });
   });
 });
 
@@ -311,14 +368,50 @@ describe('order of delivery, lost and repeated events', () => {
     expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE });
   });
 
-  it('never replaces a newer answer from Creem with an older one', async () => {
+  it('asks Creem about a subscription once at a time, so two overlapping notices are recorded in the order it was asked', async () => {
     await sell('sub_1', 'prod_pro', NOW);
-    // Two lookups overlap: the one started later is recorded first.
-    expect(await change('sub_1', { product: 'prod_biz' }, NOW + 10_000)).toBe('plan_granted');
+    const slow = slowCreem();
+    // Creem is asked while the subscription is still Pro; the answer takes its time.
+    const first = handleBillingEvent(db, event('subscription.update'), API_ENV, slow.fetchImpl, NOW + 1000);
+    await settle();
+    expect(slow.onTheWay()).toBe(1);
+    // Meanwhile it is upgraded, and the notice about that arrives in the same millisecond.
+    creem.sub_1 = { status: 'active', product: 'prod_biz' };
+    const second = handleBillingEvent(db, event('subscription.update'), API_ENV, slow.fetchImpl, NOW + 1000);
+    await settle();
+    // Creem is not asked a second time before the first answer is in.
+    expect(slow.onTheWay()).toBe(1);
+    expect(slow.fetchImpl).toHaveBeenCalledTimes(1);
+    slow.release();
+    expect(await first).toBe('plan_granted');
+    expect(ws().plan).toBe('pro');
+    await settle();
+    expect(slow.fetchImpl).toHaveBeenCalledTimes(2);
+    slow.release();
+    expect(await second).toBe('plan_granted');
+    expect(ws().plan).toBe('business');
+    expect(ledger()).toMatchObject({ plan: 'business' });
+  });
+
+  it('numbers every question to Creem, whatever the clock says', async () => {
+    await sell();
+    const before = upkeep()!.lookup_seq;
+    // The same instant, and then a clock that went backwards.
+    await change('sub_1', { product: 'prod_biz' }, NOW);
+    expect(ws().plan).toBe('business');
+    await change('sub_1', { product: 'prod_pro' }, NOW - 5000);
+    expect(ws().plan).toBe('pro');
+    expect(upkeep()!.lookup_seq).toBe(before + 2);
+  });
+
+  it('does not put an answer over one that another server process recorded from a later question', async () => {
+    await sell('sub_1', 'prod_biz');
+    // As if a second process had asked Creem after this one and recorded its answer first.
+    db.prepare('UPDATE billing_subscriptions SET lookup_seq = lookup_seq + 10').run();
     creem.sub_1 = { status: 'active', product: 'prod_pro' };
     expect(await deliver(event('subscription.update'), NOW + 5000)).toBe('ignored_out_of_order');
     expect(ws().plan).toBe('business');
-    expect(ledger()).toMatchObject({ plan: 'business', event_at: NOW + 10_000 });
+    expect(ledger()).toMatchObject({ plan: 'business', event_at: NOW });
   });
 
   it('processes a redelivered event exactly once', async () => {
@@ -332,17 +425,59 @@ describe('order of delivery, lost and repeated events', () => {
     expect(count(db, 'billing_events')).toBe(1);
   });
 
+  it('handles two overlapping deliveries of the same event once', async () => {
+    creem.sub_1 = { status: 'active' };
+    const slow = slowCreem();
+    const e = event('checkout.completed');
+    const both = [handleBillingEvent(db, e, API_ENV, slow.fetchImpl, NOW), handleBillingEvent(db, e, API_ENV, slow.fetchImpl, NOW)];
+    await settle();
+    expect(slow.onTheWay()).toBe(1);
+    slow.release();
+    expect(await Promise.all(both)).toEqual(['plan_granted', 'duplicate']);
+    expect(slow.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(events()).toEqual([{ event_type: 'checkout.completed', outcome: 'plan_granted', workspace_id: t.workspace.id }]);
+  });
+
+  it.each([
+    ['cannot reach Creem', [503, 200]],
+    ['is handled', [200, 503]],
+  ])('ends up handled, once, when two deliveries of one event overlap and the first %s', async (_label, statuses) => {
+    quiet();
+    creem.sub_1 = { status: 'active' };
+    const flaky = vi.fn(async (url: string, init?: RequestInit) => (statuses[flaky.mock.calls.length - 1] === 200 ? api(url, init) : new Response('no', { status: 503 })));
+    const e = event('checkout.completed');
+    const results = await Promise.allSettled([handleBillingEvent(db, e, API_ENV, flaky as unknown as typeof fetch, NOW), handleBillingEvent(db, e, API_ENV, flaky as unknown as typeof fetch, NOW)]);
+    expect(results.map((r) => (r.status === 'fulfilled' ? r.value : 'failed')).sort()).toEqual(statuses[0] === 200 ? ['duplicate', 'plan_granted'] : ['failed', 'plan_granted']);
+    expect(events()).toEqual([{ event_type: 'checkout.completed', outcome: 'plan_granted', workspace_id: t.workspace.id }]);
+    expect(ws().plan).toBe('pro');
+  });
+
   it('records every event with its outcome', async () => {
     quiet();
     await sell();
-    creem.sub_x = { status: 'active', product: 'prod_unknown' };
-    await deliver(event('subscription.paid', { sub: 'sub_x' }));
+    // Something else the same Creem account sells: it names no QuoteSign workspace.
+    creem.sub_x = { status: 'active', product: 'prod_unknown', workspace: null };
+    await deliver(event('subscription.paid', { sub: 'sub_x', workspace: null }));
     await deliver(event('checkout.completed', { sub: null }));
-    expect(db.prepare('SELECT event_type, outcome, workspace_id FROM billing_events ORDER BY rowid').all()).toEqual([
+    expect(events()).toEqual([
       { event_type: 'checkout.completed', outcome: 'plan_granted', workspace_id: t.workspace.id },
       { event_type: 'subscription.paid', outcome: 'ignored_unknown_product', workspace_id: null },
       { event_type: 'checkout.completed', outcome: 'recorded', workspace_id: null },
     ]);
+  });
+
+  it('can retry an event whose stored copy was cut off', async () => {
+    quiet();
+    creem.sub_1 = 503;
+    const e = event('checkout.completed');
+    (e.object as Record<string, unknown>).note = 'x'.repeat(105_000);
+    await expectCode(() => deliver(e), 'billing_failed');
+    const stored = db.prepare('SELECT payload, subscription_id, workspace_hint FROM billing_events').get() as { payload: string; subscription_id: string; workspace_hint: string };
+    expect(() => JSON.parse(stored.payload)).toThrow();
+    expect(stored).toMatchObject({ subscription_id: 'sub_1', workspace_hint: t.workspace.id });
+    creem.sub_1 = { status: 'active' };
+    expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + DAY)).toEqual({ events: 1, subscriptions: 0 });
+    expect(ws().plan).toBe('pro');
   });
 });
 
@@ -355,14 +490,79 @@ describe('whose subscription it is', () => {
     expect(wsOf(other.workspace.id).plan).toBe('free');
   });
 
-  it('uses the event’s workspace when Creem’s record names none, and then the customer', async () => {
+  it('uses the workspace the event names when Creem’s record names none', async () => {
     creem.sub_1 = { status: 'active', workspace: null };
     expect(await deliver(event('checkout.completed'))).toBe('plan_granted');
     expect(ledger()).toMatchObject({ workspace_id: t.workspace.id });
-    // A second subscription that names no workspace anywhere: the customer has exactly one.
-    creem.sub_2 = { status: 'active', product: 'prod_biz', workspace: null };
-    expect(await deliver(event('subscription.paid', { sub: 'sub_2', workspace: null }))).toBe('plan_granted');
-    expect(ledger('sub_2')).toMatchObject({ workspace_id: t.workspace.id });
+  });
+
+  it('never works out the workspace from who the customer is', async () => {
+    quiet();
+    const other = await makeTenant(db);
+    await sell();
+    // The same customer pays for a second subscription. For the moment nothing says for which workspace.
+    creem.sub_2 = { status: 'active', product: 'prod_biz', workspace: null, customer: 'cust_1' };
+    expect(await deliver(event('subscription.paid', { sub: 'sub_2', workspace: null }), NOW + 1000)).toBe('ignored_unknown_workspace');
+    expect(ledger('sub_2')).toMatchObject({ workspace_id: null, state: 'active', plan: 'business' });
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
+    expect(duplicateSubscriptions(db, ws(), NOW)).toEqual([]);
+    // Creem's record turns out to name the other workspace: that is whose it is.
+    creem.sub_2 = { status: 'active', product: 'prod_biz', workspace: other.workspace.id, customer: 'cust_1' };
+    expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + DAY)).toEqual({ events: 0, subscriptions: 1 });
+    expect(ledger('sub_2')).toMatchObject({ workspace_id: other.workspace.id });
+    expect(wsOf(other.workspace.id)).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
+  });
+
+  it('gives a subscription to nobody while the workspace it names does not exist', async () => {
+    quiet();
+    await sell();
+    // Creem's record names a workspace QuoteSign does not have; the customer is the one of an existing workspace.
+    creem.sub_2 = { status: 'active', product: 'prod_biz', workspace: 'ws_missing', customer: 'cust_1' };
+    expect(await deliver(event('checkout.completed', { sub: 'sub_2', workspace: t.workspace.id }), NOW + 1000)).toBe('ignored_unknown_workspace');
+    expect(ledger('sub_2')).toMatchObject({ workspace_id: null });
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
+  });
+
+  it('does not attribute a subscription about which the events disagree', async () => {
+    quiet();
+    const other = await makeTenant(db);
+    creem.sub_1 = 503;
+    await expectCode(() => deliver(event('checkout.completed', { workspace: other.workspace.id })), 'billing_failed');
+    creem.sub_1 = { status: 'active', workspace: null };
+    expect(await deliver(event('subscription.paid'), NOW + 1000)).toBe('ignored_unknown_workspace');
+    expect(ledger()).toMatchObject({ workspace_id: null });
+  });
+
+  it.each(['the one that names the workspace', 'the one that does not'])('binds the workspace when two events overlap and %s is first', async (firstOne) => {
+    creem.sub_1 = { status: 'active', workspace: null };
+    const slow = slowCreem();
+    const named = () => handleBillingEvent(db, event('checkout.completed'), API_ENV, slow.fetchImpl, NOW);
+    const bare = () => handleBillingEvent(db, event('subscription.paid', { workspace: null }), API_ENV, slow.fetchImpl, NOW);
+    const [early, late] = firstOne.includes('names') ? [named, bare] : [bare, named];
+    // The second one arrives while Creem's answer to the first is on its way.
+    const both = [early()];
+    await settle();
+    both.push(late());
+    await settle();
+    expect(slow.onTheWay()).toBe(1);
+    slow.release();
+    await settle();
+    slow.release();
+    expect(await Promise.all(both)).toEqual(['plan_granted', 'plan_granted']);
+    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id });
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
+  });
+
+  it('lets an answer that comes too late to say what the subscription is still say whose it is', async () => {
+    quiet();
+    creem.sub_1 = { status: 'active', workspace: null };
+    expect(await deliver(event('subscription.paid', { workspace: null }))).toBe('ignored_unknown_workspace');
+    // (A later answer was recorded by another process meanwhile.)
+    db.prepare('UPDATE billing_subscriptions SET lookup_seq = lookup_seq + 10').run();
+    expect(await deliver(event('checkout.completed'), NOW + 1000)).toBe('ignored_out_of_order');
+    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id, event_at: NOW });
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
   });
 
   it('never guesses between two workspaces of one customer', async () => {
@@ -401,17 +601,19 @@ describe('whose subscription it is', () => {
     expect(ledger()).toMatchObject({ workspace_id: t.workspace.id });
   });
 
-  it('processes an event again once the reason it was ignored has been fixed', async () => {
+  it('keeps a purchase made on a product that is not configured, and grants it once the configuration is corrected', async () => {
     quiet();
     creem.sub_1 = { status: 'active', product: 'prod_new' };
     const e = event('checkout.completed');
-    expect(await deliver(e)).toBe('ignored_unknown_product');
+    expect(await deliver(e)).toBe('pending');
     // Nothing was decided on the way: no owner fixed, no plan given.
     expect(ledger()).toBeUndefined();
     expect(ws().plan).toBe('free');
     const fixed = { ...API_ENV, CREEM_PRODUCT_BUSINESS: 'prod_new' };
-    expect(await handleBillingEvent(db, e, fixed, api as unknown as typeof fetch, NOW + 1000)).toBe('plan_granted');
+    // Nobody has to send it again.
+    expect(await runBillingMaintenance(db, fixed, api as unknown as typeof fetch, NOW + DAY)).toEqual({ events: 1, subscriptions: 0 });
     expect(ws().plan).toBe('business');
+    expect(await handleBillingEvent(db, e, fixed, api as unknown as typeof fetch, NOW + 2 * DAY)).toBe('duplicate');
     expect(count(db, 'billing_events')).toBe(1);
   });
 
@@ -511,6 +713,27 @@ describe('two subscriptions for one workspace', () => {
     expect(ws()).toMatchObject({ plan: 'business', plan_status: 'canceling', plan_expires_at: END, billing_subscription_id: 'sub_1' });
     expect(duplicateSubscriptions(db, ws(), NOW + 2000)).toEqual([]);
     expect(audit().some((a) => a.detail.startsWith('also paying'))).toBe(false);
+  });
+
+  it('reports two renewing subscriptions also while the workspace runs on a third that is ending', async () => {
+    quiet();
+    await sell('sub_biz', 'prod_biz');
+    await change('sub_biz', { status: 'canceled', periodEnd: NOW + 10 * DAY }, NOW + 1000, 'subscription.canceled');
+    creem.sub_a = { status: 'active', product: 'prod_pro' };
+    expect(await deliver(event('checkout.completed', { sub: 'sub_a' }), NOW + 2000)).toBe('recorded');
+    expect(duplicateSubscriptions(db, ws(), NOW + 2000)).toEqual([]);
+    creem.sub_b = { status: 'active', product: 'prod_pro', periodEnd: END + 5 * DAY };
+    expect(await deliver(event('checkout.completed', { sub: 'sub_b' }), NOW + 3000)).toBe('recorded');
+    // Business is what the workspace has; of the two Pro subscriptions that renew, one is one too many.
+    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_biz' });
+    expect(duplicateSubscriptions(db, ws(), NOW + 3000).map((s) => s.id)).toEqual(['sub_a']);
+    expect(audit().filter((a) => a.detail.startsWith('also paying')).map((a) => a.detail)).toEqual([
+      'also paying for sub_a (pro) while running on subscription sub_biz (business); cancel what is not wanted in the customer portal',
+    ]);
+    // After Business has run out the workspace is on the Pro subscription paid for longest; the other is still reported.
+    const after = getWorkspace(db, t.workspace.id, NOW + 10 * DAY)!;
+    expect(after).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_b' });
+    expect(duplicateSubscriptions(db, after, NOW + 10 * DAY).map((s) => s.id)).toEqual(['sub_a']);
   });
 
   it('hands over to the other subscription when the one in use runs out, without any event', async () => {
@@ -632,7 +855,39 @@ describe('when Creem cannot be asked', () => {
       // A subscription Creem does not know is left as it is.
       delete creem.sub_2;
       expect(await maintain(END + 30 * DAY + GRACE)).toEqual({ events: 0, subscriptions: 0 });
-      expect(ledger('sub_2')).toMatchObject({ state: 'active' });
+      expect(ledger('sub_2')).toMatchObject({ state: 'active', paid_through: END + 30 * DAY + GRACE });
+      expect(upkeep('sub_2')).toMatchObject({ unresolved: 'missing' });
+    });
+
+    it('gets round to every subscription, also when more are due than one run takes and some never answer', async () => {
+      quiet();
+      // Three subscriptions are due. Creem never knows the first two; the third renewed without a word.
+      for (const id of ['sub_a', 'sub_b', 'sub_c']) await sell(id);
+      delete creem.sub_a;
+      delete creem.sub_b;
+      creem.sub_c = { status: 'active', periodEnd: END + 30 * DAY };
+      api.mockClear();
+      const run = (now: number) => runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, now, 2);
+      expect(await run(END + GRACE - DAY)).toEqual({ events: 0, subscriptions: 0 });
+      expect(calls()).toEqual(lookups('sub_a', 'sub_b'));
+      // The next day the one that has not had its turn comes first.
+      api.mockClear();
+      expect(await run(END + GRACE)).toEqual({ events: 0, subscriptions: 1 });
+      expect(calls()).toEqual(lookups('sub_c', 'sub_a'));
+      expect(ledger('sub_c')).toMatchObject({ paid_through: END + 30 * DAY + GRACE });
+    });
+
+    it('gets round to every waiting event, also when more are waiting than one run takes', async () => {
+      quiet();
+      for (const id of ['sub_a', 'sub_b', 'sub_c']) {
+        creem[id] = 503;
+        await expectCode(() => deliver(event('checkout.completed', { sub: id })), 'billing_failed');
+      }
+      creem.sub_c = { status: 'active' };
+      const run = (now: number) => runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, now, 2);
+      expect(await run(NOW + DAY)).toEqual({ events: 0, subscriptions: 0 });
+      expect(await run(NOW + 2 * DAY)).toEqual({ events: 1, subscriptions: 0 });
+      expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_c' });
     });
 
     it('does nothing while billing is not configured', async () => {
@@ -673,27 +928,106 @@ describe('startPlanChange (checkout, in-place upgrade, or neither)', () => {
     expect(ws().plan).toBe('business');
   });
 
-  it('leaves the plan untouched when Creem rejects the upgrade', async () => {
+  it('leaves the plan untouched, and nothing waiting, when Creem refuses the upgrade', async () => {
     quiet();
     await sell();
     upgradeStatus = 422;
     await expectCode(() => buy('business', NOW + 5000), 'billing_failed');
     expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active' });
+    expect(upkeep()).toMatchObject({ pending_plan: null, pending_since: null });
+    // Asking again is possible at once.
+    upgradeStatus = 200;
+    expect(await buy('business', NOW + 6000)).toEqual({ kind: 'upgraded', plan: 'business' });
   });
 
-  it.each<[string, () => void]>([
-    ['its record does not show the new plan yet', () => (upgradeShows = false)],
-    ['it cannot be asked afterwards', () => (creem.sub_1 = 503)],
-  ])('reports the upgrade as pending when Creem accepted it but %s', async (_label, arrange) => {
+  it('remembers an upgrade when it is not known whether Creem carried it out', async () => {
     quiet();
     await sell();
-    arrange();
-    expect(await buy('business', NOW + 5000)).toEqual({ kind: 'pending' });
-    expect(ws().plan).toBe('pro');
-    // The webhook settles it.
+    upgradeStatus = 502;
+    await expectCode(() => buy('business', NOW + 5000), 'billing_failed');
+    expect(upkeep()).toMatchObject({ pending_plan: 'business', pending_since: NOW + 5000 });
+    // It did go through. Nothing announces it; the daily job finds out although the plan is paid for weeks ahead.
     creem.sub_1 = { status: 'active', product: 'prod_biz' };
-    expect(await deliver(event('subscription.update'), NOW + 6000)).toBe('plan_granted');
+    expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + 10_000)).toEqual({ events: 0, subscriptions: 1 });
     expect(ws().plan).toBe('business');
+    expect(upkeep()).toMatchObject({ pending_plan: null, pending_since: null });
+  });
+
+  describe('when Creem accepted the upgrade but does not show it', () => {
+    it.each<[string, () => void]>([
+      ['its record does not show the new plan yet', () => (upgradeShows = false)],
+      ['it cannot be asked afterwards', () => (creem.sub_1 = 503)],
+    ])('reports it as pending while %s, and the webhook settles it', async (_label, arrange) => {
+      quiet();
+      await sell();
+      arrange();
+      expect(await buy('business', NOW + 5000)).toEqual({ kind: 'pending' });
+      expect(ws().plan).toBe('pro');
+      expect(upkeep()).toMatchObject({ pending_plan: 'business', pending_since: NOW + 5000 });
+      creem.sub_1 = { status: 'active', product: 'prod_biz' };
+      expect(await deliver(event('subscription.update'), NOW + 6000)).toBe('plan_granted');
+      expect(ws().plan).toBe('business');
+      expect(upkeep()).toMatchObject({ pending_plan: null });
+    });
+
+    it('finds out by itself when no webhook ever comes', async () => {
+      quiet();
+      await sell();
+      creem.sub_1 = 503;
+      expect(await buy('business', NOW + 5000)).toEqual({ kind: 'pending' });
+      // Paid for a month ahead: nothing else would make the daily job look at it.
+      creem.sub_1 = { status: 'active', product: 'prod_biz' };
+      expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + 60_000)).toEqual({ events: 0, subscriptions: 1 });
+      expect(ws().plan).toBe('business');
+      expect(audit()[0]).toMatchObject({ actor_label: 'Creem', detail: 'pro → business (subscription sub_1: active)' });
+    });
+
+    it('asks Creem again when the owner opens the billing page, at most every half minute', async () => {
+      quiet();
+      await sell();
+      creem.sub_1 = 503;
+      expect(await buy('business', NOW + 5000)).toEqual({ kind: 'pending' });
+      creem.sub_1 = { status: 'active', product: 'prod_biz' };
+      api.mockClear();
+      const page = (now: number) => confirmPendingUpgrade(db, ws(), API_ENV, api as unknown as typeof fetch, now);
+      expect(await page(NOW + 20_000)).toMatchObject({ pendingPlan: 'business', workspace: { plan: 'pro' } });
+      expect(api).not.toHaveBeenCalled();
+      expect(await page(NOW + 40_000)).toMatchObject({ pendingPlan: null, workspace: { plan: 'business' } });
+      expect(calls()).toEqual(lookups('sub_1'));
+      // Nothing is waiting any more: the page asks nothing.
+      api.mockClear();
+      expect(await page(NOW + 80_000)).toMatchObject({ pendingPlan: null, workspace: { plan: 'business' } });
+      expect(api).not.toHaveBeenCalled();
+    });
+
+    it('does not send the same upgrade to Creem twice while it is waiting', async () => {
+      quiet();
+      await sell();
+      upgradeShows = false;
+      expect(await buy('business', NOW + 5000)).toEqual({ kind: 'pending' });
+      api.mockClear();
+      expect(await buy('business', NOW + 60_000)).toEqual({ kind: 'pending' });
+      expect(calls()).toEqual(lookups('sub_1'));
+      // Two clicks at once are one request as well.
+      creem.sub_1 = { status: 'active', product: 'prod_pro' };
+      db.prepare('UPDATE billing_subscriptions SET pending_plan = NULL, pending_since = NULL').run();
+      api.mockClear();
+      expect(await Promise.all([buy('business', NOW + 70_000), buy('business', NOW + 70_000)])).toEqual([{ kind: 'pending' }, { kind: 'pending' }]);
+      expect(calls().filter((c) => c.startsWith('POST '))).toEqual(['POST /v1/subscriptions/sub_1/upgrade']);
+    });
+
+    it('gives up waiting after an hour, says so, and lets the owner ask again', async () => {
+      quiet();
+      await sell();
+      upgradeShows = false;
+      expect(await buy('business', NOW + 5000)).toEqual({ kind: 'pending' });
+      api.mockClear();
+      upgradeShows = true;
+      expect(await buy('business', NOW + 5000 + PENDING_UPGRADE_MS)).toEqual({ kind: 'upgraded', plan: 'business' });
+      expect(calls()).toEqual([...lookups('sub_1'), 'POST /v1/subscriptions/sub_1/upgrade', ...lookups('sub_1')]);
+      expect(audit().map((a) => a.detail)).toContain('upgrade to business was requested, but subscription sub_1 still shows pro an hour later; it can be requested again');
+      expect(upkeep()).toMatchObject({ pending_plan: null });
+    });
   });
 
   it('refuses a same-tier or lower-tier "upgrade" without calling Creem', async () => {
@@ -760,28 +1094,26 @@ describe('startPlanChange (checkout, in-place upgrade, or neither)', () => {
       expect(effectivePlan(ws(), LATER + 1000)).toBe('free');
     });
 
-    it('lets a payment that came through meanwhile stand', async () => {
-      // The lookup sees "past due"; the renewal is recorded while the answer is on its way.
+    it('sells nothing on the strength of an answer that a payment overtook, and the payment stands', async () => {
+      // The lookup sees "past due"; the notice of the renewal arrives while that answer is on its way.
       creem.sub_1 = { status: 'past_due' };
-      const slow = vi.fn(async (url: string, init?: RequestInit) => {
-        const res = await api(url, init);
-        if (slow.mock.calls.length === 1) {
-          creem.sub_1 = { status: 'active', periodEnd: END + 30 * DAY };
-          await deliver(event('subscription.paid'), LATER + 500);
-        }
-        return res;
-      });
-      expect(await startPlanChange(db, ws(), buyer(), 'pro', API_ENV, slow as unknown as typeof fetch, LATER)).toEqual({ kind: 'reconciled', plan: 'pro' });
+      const slow = slowCreem();
+      const purchase = startPlanChange(db, ws(), buyer(), 'pro', API_ENV, slow.fetchImpl, LATER).catch((e: unknown) => e);
+      await settle();
+      creem.sub_1 = { status: 'active', periodEnd: END + 30 * DAY };
+      const paid = handleBillingEvent(db, event('subscription.paid'), API_ENV, slow.fetchImpl, LATER + 500);
+      await settle();
+      slow.release();
+      expect(await purchase).toMatchObject({ code: 'billing_recover' });
+      await settle();
+      slow.release();
+      expect(await paid).toBe('plan_granted');
       expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + 30 * DAY + GRACE });
       expect(calls().every((c) => c.startsWith('GET '))).toBe(true);
     });
 
-    it.each<[string, Remote | undefined]>([
-      ['cancelled', { status: 'canceled', periodEnd: END }],
-      ['unknown to Creem', undefined],
-    ])('records it as over and opens a checkout when it is %s', async (_label, remote) => {
-      if (remote) creem.sub_1 = remote;
-      else delete creem.sub_1;
+    it('records it as over and opens a checkout when Creem says it is cancelled', async () => {
+      creem.sub_1 = { status: 'canceled', periodEnd: END };
       expect(await buy('pro', LATER)).toEqual(CHECKOUT);
       expect(calls()).toEqual([...lookups('sub_1'), 'POST /v1/checkouts']);
       expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled' });
@@ -792,6 +1124,26 @@ describe('startPlanChange (checkout, in-place upgrade, or neither)', () => {
       expect(calls()).toEqual(['POST /v1/checkouts']);
     });
 
+    it('sells nothing, and writes nothing off, while Creem does not know the subscription', async () => {
+      delete creem.sub_1;
+      await expectCode(() => buy('pro', LATER), 'billing_unresolved');
+      await expectCode(() => buy('pro', LATER + 1000), 'billing_unresolved');
+      expect(calls()).toEqual(lookups('sub_1', 'sub_1'));
+      // Not known there is not the same as over: it may charge again, so it is kept as it was.
+      expect(ledger()).toMatchObject({ state: 'active', plan: 'pro', paid_through: END + GRACE });
+      expect(upkeep()).toMatchObject({ unresolved: 'missing' });
+      // Once Creem answers, the purchase goes the way that answer says.
+      creem.sub_1 = { status: 'canceled', periodEnd: END };
+      expect(await buy('pro', LATER + 2000)).toEqual(CHECKOUT);
+    });
+
+    it('sells nothing while the subscription is on a product that is not configured', async () => {
+      quiet();
+      creem.sub_1 = { status: 'active', product: 'prod_typo', periodEnd: END + 30 * DAY };
+      await expectCode(() => buy('pro', LATER), 'billing_unresolved');
+      expect(calls()).toEqual(lookups('sub_1'));
+    });
+
     it('sells nothing while Creem cannot be reached', async () => {
       quiet();
       creem.sub_1 = 500;
@@ -800,16 +1152,58 @@ describe('startPlanChange (checkout, in-place upgrade, or neither)', () => {
       expect(ledger()).toMatchObject({ state: 'active' });
     });
 
-    it('asks about every subscription of the workspace that is not over', async () => {
+    it('asks about every subscription of the workspace that is not over, however many', async () => {
       quiet();
-      creem.sub_2 = { status: 'active', product: 'prod_pro', periodEnd: END };
-      await deliver(event('subscription.paid', { sub: 'sub_2' }), NOW + 1000);
-      api.mockClear();
+      // Seven more subscriptions over the years, all paused when last heard of. The oldest has been resumed, on Business.
+      const add = db.prepare(`INSERT INTO billing_subscriptions (id, workspace_id, state, plan, event_at, created_at) VALUES (?, ?, 'paused', 'pro', ?, ?)`);
+      for (let i = 0; i < 7; i += 1) {
+        add.run(`sub_old_${i}`, t.workspace.id, NOW + i, NOW + i);
+        creem[`sub_old_${i}`] = { status: 'paused' };
+      }
+      creem.sub_old_0 = { status: 'active', product: 'prod_biz', periodEnd: LATER + 20 * DAY };
       creem.sub_1 = { status: 'canceled', periodEnd: END };
-      creem.sub_2 = { status: 'paused' };
-      await expectCode(() => buy('pro', LATER), 'billing_recover');
-      expect(calls().sort()).toEqual(lookups('sub_1', 'sub_2'));
+      expect(await buy('pro', LATER)).toEqual({ kind: 'reconciled', plan: 'business' });
+      expect(calls().sort()).toEqual(lookups('sub_1', ...Array.from({ length: 7 }, (_, i) => `sub_old_${i}`)).sort());
+      expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_old_0' });
     });
+
+    it('refuses to decide on a partial look when there are more subscriptions than it checks in one go', async () => {
+      const add = db.prepare(`INSERT INTO billing_subscriptions (id, workspace_id, state, plan, event_at, created_at) VALUES (?, ?, 'paused', 'pro', ?, ?)`);
+      for (let i = 0; i < 25; i += 1) add.run(`sub_old_${i}`, t.workspace.id, NOW, NOW);
+      await expectCode(() => buy('pro', LATER), 'billing_unresolved');
+      expect(api).not.toHaveBeenCalled();
+    });
+  });
+
+  it('waits for a payment whose webhook is being handled at that very moment instead of selling the same thing twice', async () => {
+    creem.sub_1 = { status: 'active' };
+    const slow = slowCreem();
+    // The webhook has arrived; Creem's answer about the subscription is still on its way.
+    const webhook = handleBillingEvent(db, event('checkout.completed'), API_ENV, slow.fetchImpl, NOW);
+    await settle();
+    expect(events()).toEqual([{ event_type: 'checkout.completed', outcome: 'pending', workspace_id: t.workspace.id }]);
+    expect(ws().plan).toBe('free');
+    // The customer is back on the billing page, sees Free and clicks again.
+    const purchase = startPlanChange(db, ws(), buyer(), 'pro', API_ENV, slow.fetchImpl, NOW + 1000);
+    await settle();
+    slow.release();
+    expect(await webhook).toBe('plan_granted');
+    await settle();
+    slow.release();
+    expect(await purchase).toEqual({ kind: 'reconciled', plan: 'pro' });
+    expect(calls()).toEqual(lookups('sub_1', 'sub_1'));
+  });
+
+  it('sells nothing while a payment that names the workspace cannot be settled', async () => {
+    // A checkout was completed, but Creem's API does not show its subscription.
+    expect(await deliver(event('checkout.completed'))).toBe('pending');
+    api.mockClear();
+    await expectCode(() => buy('pro', NOW + 60_000), 'billing_unresolved');
+    expect(calls()).toEqual(lookups('sub_1'));
+    // After a month without an answer the event is no longer waited for.
+    api.mockClear();
+    expect(await buy('pro', NOW + 31 * DAY)).toEqual(CHECKOUT);
+    expect(calls()).toEqual(['POST /v1/checkouts']);
   });
 
   it('handles a payment whose webhook is still waiting instead of selling the same thing twice', async () => {
@@ -915,12 +1309,41 @@ describe('POST /api/webhooks/billing', () => {
     expect((await send('[]')).status).toBe(400);
   });
 
-  it('acknowledges ignored events with 200 so Creem stops retrying', async () => {
+  it('acknowledges an event about another product with 200 so Creem stops retrying', async () => {
     quiet();
-    creem.sub_1 = { status: 'active', product: 'prod_unknown' };
-    const res = await send(JSON.stringify(event('checkout.completed')));
+    creem.sub_1 = { status: 'active', product: 'prod_unknown', workspace: null };
+    const res = await send(JSON.stringify(event('checkout.completed', { workspace: null })));
     expect(res.status).toBe(200);
     expect((await res.json()).outcome).toBe('ignored_unknown_product');
+  });
+
+  it.each<[string, () => void]>([
+    ['Creem’s API does not know the subscription', () => delete creem.sub_1],
+    ['the purchase is on a product that is not configured', () => (creem.sub_1 = { status: 'active', product: 'prod_typo' })],
+  ])('answers 503 when %s, so that the event is sent again', async (_label, arrange) => {
+    quiet();
+    arrange();
+    const body = JSON.stringify(event('checkout.completed'));
+    const res = await send(body);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'pending' });
+    expect(count(db, 'billing_events', `outcome = 'pending'`)).toBe(1);
+    creem.sub_1 = { status: 'active' };
+    const again = await send(body);
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ received: true, outcome: 'plan_granted' });
+    expect(count(db, 'billing_events')).toBe(1);
+  });
+
+  it('acknowledges a paid subscription it cannot attribute with 200, keeps it, and says so loudly', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    creem.sub_1 = { status: 'active', workspace: null };
+    const res = await send(JSON.stringify(event('checkout.completed', { workspace: null })));
+    expect(res.status).toBe(200);
+    expect((await res.json()).outcome).toBe('ignored_unknown_workspace');
+    expect(ledger()).toMatchObject({ workspace_id: null, plan: 'pro' });
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
   it('rejects oversized bodies with 413', async () => {

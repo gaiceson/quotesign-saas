@@ -16,8 +16,8 @@ function authorized(header: string | null, secret: string): boolean {
 /**
  * Daily maintenance, called by the VPS crontab:
  *   cd /srv/quotesign && node --env-file=.env scripts/cron-daily.mjs
- * Retries emails that failed or were stranded, handles billing events that are still waiting, looks up
- * subscriptions whose paid time is running out (read-only at Creem), and prunes stale rate-limit
+ * Retries emails that failed or were stranded, asks Creem again about subscriptions that need it
+ * (events still waiting, paid time running out, upgrades not confirmed, owner unknown; read-only), and prunes stale rate-limit
  * counters, expired sessions and old outbox rows.
  */
 export async function POST(req: Request) {

@@ -4,14 +4,16 @@ import { LegalLinks } from '@/components/SiteChrome';
 import { requireAuth } from '@/lib/auth/current';
 import { billingConfigured, billingPortalUrl } from '@/lib/billing/creem';
 import { duplicateSubscriptions } from '@/lib/billing/entitlement';
-import { hasLiveSubscription } from '@/lib/billing/webhook';
+import { confirmPendingUpgrade, hasLiveSubscription } from '@/lib/billing/webhook';
 import { getDb } from '@/lib/db';
 import { BUSINESS } from '@/lib/i18n/legal';
 import { getI18n } from '@/lib/i18n/server';
 import { effectivePlan } from '@/lib/plans';
 
 export default async function BillingPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
-  const { workspace } = await requireAuth();
+  const ctx = await requireAuth();
+  // An upgrade that Creem has not shown yet is looked up again when its owner opens this page.
+  const { workspace, pendingPlan } = await confirmPendingUpgrade(getDb(), ctx.workspace);
   const { d } = await getI18n();
   const t = d.billing;
   const plan = effectivePlan(workspace);
@@ -36,6 +38,15 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
         </p>
       </section>
 
+      {pendingPlan && (
+        <section className="card notice" data-testid="pending-upgrade">
+          <h2>{t.pendingTitle}</h2>
+          <p>
+            {t.pendingHint.replace('{plan}', d.pricing[pendingPlan].name)} <a href={`mailto:${BUSINESS.email}`}>{BUSINESS.email}</a>
+          </p>
+        </section>
+      )}
+
       {duplicates.length > 0 && (
         <section className="card notice" data-testid="duplicate-subscriptions">
           <h2>{t.duplicateTitle}</h2>
@@ -53,7 +64,7 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
       )}
 
       {!configured && <p className="notice">{t.notConfigured}</p>}
-      <PricingCards d={d} current={plan} canCheckout={configured} inPlaceUpgrade={hasLiveSubscription(workspace)} />
+      <PricingCards d={d} current={plan} canCheckout={configured && !pendingPlan} inPlaceUpgrade={hasLiveSubscription(workspace)} />
 
       {portal && (
         <section className="card">
@@ -64,6 +75,10 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
           </a>
         </section>
       )}
+
+      <p className="small muted" data-testid="billing-help">
+        {t.help} <a href={`mailto:${BUSINESS.email}`}>{BUSINESS.email}</a>
+      </p>
 
       <p className="small muted row" data-testid="billing-legal">
         {t.legal} <LegalLinks d={d} />

@@ -114,6 +114,14 @@ export function periodEndOf(subscription: Record<string, unknown> | null | undef
   return typeof fromTx === 'number' && Number.isFinite(fromTx) ? fromTx : NaN;
 }
 
+/** Creem answered the request and refused it (4xx): nothing was changed there. Any other failure leaves that open. */
+export class CreemRejected extends AppError {
+  constructor() {
+    super('billing_failed');
+    this.name = 'CreemRejected';
+  }
+}
+
 function idOf(product: unknown): string | null {
   if (typeof product === 'string' && product) return product;
   const id = product && typeof product === 'object' ? (product as { id?: unknown }).id : undefined;
@@ -124,6 +132,8 @@ function idOf(product: unknown): string | null {
  * Moves an existing subscription to another product (`POST /v1/subscriptions/{id}/upgrade`).
  * Used for Pro → Business so the customer never ends up with two subscriptions
  * billing in parallel. Returns the period end Creem reports afterwards (NaN when it does not say).
+ * Throws `CreemRejected` when Creem refused, and a plain `billing_failed` when it is not known
+ * whether the upgrade went through (no answer, a server error, an answer that does not show the product).
  */
 export async function upgradeSubscription(input: { subscriptionId: string; plan: PaidPlan }, env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<{ periodEnd: number }> {
   const productId = productForPlan(input.plan, env);
@@ -135,11 +145,16 @@ export async function upgradeSubscription(input: { subscriptionId: string; plan:
       body: JSON.stringify({ product_id: productId, update_behavior: 'proration-charge-immediately' }),
       signal: AbortSignal.timeout(15_000),
     });
+    if (res.status >= 400 && res.status < 500) {
+      console.error(`[quotesign:billing] subscription upgrade refused: Creem responded ${res.status}`);
+      throw new CreemRejected();
+    }
     if (!res.ok) throw new Error(`Creem responded ${res.status}`);
     const subscription = (await res.json()) as Record<string, unknown>;
     if (idOf(subscription.product) !== productId) throw new Error('Creem did not confirm the new product');
     return { periodEnd: periodEndOf(subscription) };
   } catch (e) {
+    if (e instanceof CreemRejected) throw e;
     console.error('[quotesign:billing] subscription upgrade failed:', e);
     throw new AppError('billing_failed');
   }
