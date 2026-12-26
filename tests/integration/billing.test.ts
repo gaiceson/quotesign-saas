@@ -38,6 +38,9 @@ let upgradeShows: boolean;
 let upgradeStatus: number;
 /** Something that happens at Creem right after it carried out an upgrade. */
 let afterUpgrade: (() => void) | null;
+/** Number of checkouts Creem has opened; each has a URL of its own once `distinctCheckouts` is set. */
+let checkoutsOpened: number;
+let distinctCheckouts: boolean;
 let api: ReturnType<typeof creemApi>;
 
 function creemApi() {
@@ -67,7 +70,10 @@ function creemApi() {
       afterUpgrade?.();
       return Response.json({ id: upgrade[1], object: 'subscription', status: 'active', product: { id: product } });
     }
-    if (url.endsWith('/v1/checkouts') && method === 'POST') return Response.json({ checkout_url: 'https://checkout.creem.io/ch_9' });
+    if (url.endsWith('/v1/checkouts') && method === 'POST') {
+      checkoutsOpened += 1;
+      return Response.json({ checkout_url: distinctCheckouts ? `https://checkout.creem.io/ch_${checkoutsOpened}` : 'https://checkout.creem.io/ch_9' });
+    }
     return new Response('unexpected request', { status: 500 });
   });
 }
@@ -79,6 +85,8 @@ beforeEach(async () => {
   upgradeShows = true;
   upgradeStatus = 200;
   afterUpgrade = null;
+  checkoutsOpened = 0;
+  distinctCheckouts = false;
   api = creemApi();
 });
 afterEach(() => void vi.restoreAllMocks());
@@ -147,6 +155,8 @@ function event(eventType = 'subscription.paid', o: { sub?: string | null; worksp
 /** A purchase started by the owner of a workspace. */
 const buyAs = (who: Tenant, plan: 'pro' | 'business', now = NOW) => startPlanChange(db, wsOf(who.workspace.id), { ...who.actor, email: who.user.email }, plan, API_ENV, api as unknown as typeof fetch, now);
 const CHECKOUT = { kind: 'checkout', url: 'https://checkout.creem.io/ch_9' };
+/** The n-th checkout Creem opened in a test that sets `distinctCheckouts`. */
+const checkoutNo = (no: number) => ({ kind: 'checkout', url: `https://checkout.creem.io/ch_${no}` });
 const dispute = (id = 'sub_1') => db.prepare('SELECT unresolved, disputed_workspace_id, owner_confirmed_at FROM billing_subscriptions WHERE id = ?').get(id) as { unresolved: string | null; disputed_workspace_id: string | null; owner_confirmed_at: number | null };
 const auditOf = (who: Tenant) => listAudit(db, who.workspace.id).filter((a) => a.action === 'billing.plan_changed');
 const DISPUTED = 'subscription sub_1: the payment records also attribute it to another workspace; plan changes are on hold until support has checked it';
@@ -1084,13 +1094,15 @@ describe('startPlanChange (checkout, in-place upgrade, or neither)', () => {
   });
 
   it('opens one checkout for two clicks at the same moment, and hands that one out again for a while', async () => {
-    expect(await Promise.all([buy('pro'), buy('pro')])).toEqual([CHECKOUT, CHECKOUT]);
+    distinctCheckouts = true;
+    expect(await Promise.all([buy('pro'), buy('pro')])).toEqual([checkoutNo(1), checkoutNo(1)]);
     expect(calls()).toEqual(['POST /v1/checkouts']);
-    expect(await buy('pro', NOW + CHECKOUT_REUSE_MS - 1)).toEqual(CHECKOUT);
+    expect(await buy('pro', NOW + CHECKOUT_REUSE_MS - 1)).toEqual(checkoutNo(1));
     expect(calls()).toHaveLength(1);
     // Another plan, or later on: a checkout of its own.
-    await buy('business', NOW + 1000);
-    await buy('pro', NOW + CHECKOUT_REUSE_MS);
+    expect(await buy('business', NOW + 1000)).toEqual(checkoutNo(2));
+    expect(await buy('pro', NOW + CHECKOUT_REUSE_MS)).toEqual(checkoutNo(3));
+    expect(await buy('business', NOW + 2000)).toEqual(checkoutNo(2));
     expect(calls()).toEqual(['POST /v1/checkouts', 'POST /v1/checkouts', 'POST /v1/checkouts']);
     // Once a payment has arrived, the checkout for that plan has done its work; the other one is still the one that is open.
     await sell('sub_1', 'prod_pro', NOW + CHECKOUT_REUSE_MS + 1000);
@@ -1116,12 +1128,27 @@ describe('startPlanChange (checkout, in-place upgrade, or neither)', () => {
   });
 
   it('opens a new checkout instead of handing out one that was opened for another product', async () => {
-    expect(await buy('pro')).toEqual(CHECKOUT);
-    expect(await buy('pro', NOW + 1000, { ...API_ENV, CREEM_PRODUCT_PRO: 'prod_pro_2027' })).toEqual(CHECKOUT);
+    distinctCheckouts = true;
+    expect(await buy('pro')).toEqual(checkoutNo(1));
+    expect(await buy('pro', NOW + 1000, { ...API_ENV, CREEM_PRODUCT_PRO: 'prod_pro_2027' })).toEqual(checkoutNo(2));
     expect(calls()).toEqual(['POST /v1/checkouts', 'POST /v1/checkouts']);
     expect(JSON.parse((api.mock.calls[1]![1] as RequestInit).body as string)).toMatchObject({ product_id: 'prod_pro_2027' });
-    expect(await buy('pro', NOW + 2000, { ...API_ENV, CREEM_PRODUCT_PRO: 'prod_pro_2027' })).toEqual(CHECKOUT);
+    expect(await buy('pro', NOW + 2000, { ...API_ENV, CREEM_PRODUCT_PRO: 'prod_pro_2027' })).toEqual(checkoutNo(2));
     expect(calls()).toHaveLength(2);
+  });
+
+  it('says that the lesser plan is active when its payment arrives while a checkout for the higher one is being opened', async () => {
+    creem.sub_1 = { status: 'active' };
+    const slow = slowCreem();
+    const purchase = startPlanChange(db, ws(), buyer(), 'business', API_ENV, slow.fetchImpl, NOW);
+    await settle();
+    // In another tab the Pro checkout was paid a moment ago.
+    const paid = handleBillingEvent(db, event('checkout.completed'), API_ENV, slow.fetchImpl, NOW + 500);
+    await settle();
+    expect(await slow.finish(Promise.all([purchase, paid]))).toEqual([{ kind: 'reconciled', plan: 'pro' }, 'plan_granted']);
+    // Business is an upgrade of that subscription now, not a second one: no checkout is handed out or kept.
+    expect(count(db, 'billing_checkouts')).toBe(0);
+    expect(calls().filter((c) => c.startsWith('POST '))).toEqual(['POST /v1/checkouts']);
   });
 
   it('upgrades the running subscription in place and reads the result back from Creem', async () => {
@@ -1793,6 +1820,99 @@ describe('what an operator can decide', () => {
     await expectCode(() => buyAs(t, 'pro', NOW + 1000), 'billing_unresolved');
     expect(crowdedWorkspaces(db, NOW + 1000)).toEqual([expect.objectContaining({ workspaceId: t.workspace.id })]);
     expect(crowdedWorkspaces(db, NOW + 1000)[0]!.subscriptions).toHaveLength(26);
+  });
+
+  it('lets a subscription be closed as over after its owner was confirmed, which ends everything that waited for it', async () => {
+    expect(await deliver(event('checkout.completed', { workspace: null }))).toBe('pending');
+    resolveSubscription(db, 'sub_1', { kind: 'owner', workspaceId: t.workspace.id }, 'looked like theirs', NOW + 1000);
+    // Creem still does not know it.
+    expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + DAY)).toEqual({ events: 0, subscriptions: 0 });
+    await expectCode(() => buyAs(t, 'pro', NOW + DAY + 1000), 'billing_unresolved');
+    // It turns out to have been deleted.
+    resolveSubscription(db, 'sub_1', { kind: 'over' }, 'deleted test subscription', NOW + DAY + 2000);
+    expect(openBillingItems(db, NOW + DAY + 3000)).toEqual([]);
+    expect(hasUnsettledBilling(db, t.workspace.id, NOW + DAY + 3000)).toBe(false);
+    api.mockClear();
+    expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + 2 * DAY)).toEqual({ events: 0, subscriptions: 0 });
+    expect(api).not.toHaveBeenCalled();
+    expect(await buyAs(t, 'pro', NOW + 2 * DAY + 1000)).toEqual(CHECKOUT);
+    expect(calls()).toEqual(['POST /v1/checkouts']);
+  });
+
+  it('gives no more on a subscription that was closed as over while Creem shows it cancelled, whatever else a later answer says', async () => {
+    quiet();
+    const other = await makeTenant(db);
+    await sell('sub_1', 'prod_pro', NOW, { periodEnd: NOW + DAY });
+    creem.sub_1 = { status: 'canceled', product: 'prod_biz', periodEnd: NOW + 50 * DAY, workspace: other.workspace.id };
+    await deliver(event('subscription.canceled', { workspace: null }), NOW + 1000);
+    resolveSubscription(db, 'sub_1', { kind: 'over' }, 'refunded', NOW + 2000);
+    const closed = { workspace_id: t.workspace.id, state: 'canceled', plan: 'pro', paid_through: NOW + DAY + GRACE };
+    expect(ledger()).toMatchObject(closed);
+    // The same cancelled Business record is read again.
+    await deliver(event('subscription.update', { workspace: null }), NOW + 3000);
+    expect(ledger()).toMatchObject(closed);
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceled', plan_expires_at: NOW + DAY + GRACE });
+    expect(wsOf(other.workspace.id).plan).toBe('free');
+    expect(dispute()).toMatchObject({ unresolved: null, disputed_workspace_id: null });
+    // Only a subscription that Creem shows running is open again.
+    creem.sub_1 = { status: 'active', product: 'prod_biz', periodEnd: NOW + 50 * DAY, workspace: t.workspace.id };
+    await deliver(event('subscription.active', { workspace: null }), NOW + 4000);
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', plan_expires_at: NOW + 50 * DAY + GRACE });
+  });
+
+  it('gives nothing on a subscription that was closed as over before it was ever on record, while Creem shows it cancelled', async () => {
+    quiet();
+    expect(await deliver(event('checkout.completed'))).toBe('pending');
+    resolveSubscription(db, 'sub_1', { kind: 'over' }, 'charged back', NOW + 1000);
+    // Creem knows it after all: cancelled, on Business, with paid time on it, for this workspace.
+    creem.sub_1 = { status: 'canceled', product: 'prod_biz', periodEnd: NOW + 20 * DAY };
+    await deliver(event('subscription.canceled'), NOW + 2000);
+    expect(ledger()).toMatchObject({ workspace_id: null, state: 'canceled', paid_through: null });
+    expect(ws()).toMatchObject({ plan: 'free', billing_subscription_id: null });
+    expect(openBillingItems(db, NOW + 3000)).toEqual([]);
+    expect(hasUnsettledBilling(db, t.workspace.id, NOW + 3000)).toBe(false);
+  });
+
+  it('keeps asking after an owner was confirmed while the cancelled subscription is on a product that is not configured', async () => {
+    quiet();
+    const other = await makeTenant(db);
+    await sell();
+    creem.sub_1 = { status: 'canceled', product: 'prod_biz', periodEnd: NOW + 30 * DAY, workspace: other.workspace.id };
+    await deliver(event('subscription.canceled', { workspace: null }), NOW + 1000);
+    resolveSubscription(db, 'sub_1', { kind: 'owner', workspaceId: other.workspace.id }, 'their invoice', NOW + 2000);
+    // The first time Creem is asked, the Business product id is mistyped in the configuration.
+    const typo = { ...API_ENV, CREEM_PRODUCT_BUSINESS: 'prod_typo' };
+    expect(await runBillingMaintenance(db, typo, api as unknown as typeof fetch, NOW + DAY)).toEqual({ events: 0, subscriptions: 1 });
+    expect(wsOf(other.workspace.id)).toMatchObject({ plan: 'pro' });
+    expect(openBillingItems(db, NOW + DAY).map((i) => i.subscriptionId)).toEqual(['sub_1']);
+    expect(hasUnsettledBilling(db, other.workspace.id, NOW + DAY)).toBe(true);
+    // Corrected: the daily job alone puts it right.
+    expect(await runBillingMaintenance(db, API_ENV, api as unknown as typeof fetch, NOW + 2 * DAY)).toEqual({ events: 0, subscriptions: 1 });
+    expect(wsOf(other.workspace.id)).toMatchObject({ plan: 'business', plan_status: 'canceled', plan_expires_at: NOW + 30 * DAY });
+    expect(openBillingItems(db, NOW + 2 * DAY)).toEqual([]);
+    expect(hasUnsettledBilling(db, other.workspace.id, NOW + 2 * DAY)).toBe(false);
+  });
+
+  it('does not hand out the checkout again that a subscription assigned by support was bought through', async () => {
+    quiet();
+    distinctCheckouts = true;
+    expect(await buyAs(t, 'pro')).toEqual(checkoutNo(1));
+    // It was paid, but nothing says for which workspace.
+    creem.sub_1 = { status: 'active', workspace: null };
+    expect(await deliver(event('checkout.completed', { workspace: null }), NOW + 1000)).toBe('ignored_unknown_workspace');
+    resolveSubscription(db, 'sub_1', { kind: 'owner', workspaceId: t.workspace.id }, 'receipt', NOW + 2000);
+    expect(count(db, 'billing_checkouts')).toBe(0);
+    // Cancelled the same minute; buying again is a new checkout.
+    await change('sub_1', { status: 'canceled' }, NOW + 3000, 'subscription.canceled');
+    expect(await buyAs(t, 'pro', NOW + 4000)).toEqual(checkoutNo(2));
+  });
+
+  it('lists a workspace that is over the limit only as the other party of disputes', async () => {
+    quiet();
+    const other = await makeTenant(db);
+    const add = db.prepare(`INSERT INTO billing_subscriptions (id, workspace_id, state, plan, event_at, created_at, unresolved, disputed_workspace_id) VALUES (?, ?, 'paused', 'pro', ?, ?, 'owner', ?)`);
+    for (let i = 0; i < 26; i += 1) add.run(`sub_old_${i}`, t.workspace.id, NOW, NOW, other.workspace.id);
+    expect(crowdedWorkspaces(db, NOW).map((w) => w.workspaceId).sort()).toEqual([t.workspace.id, other.workspace.id].sort());
   });
 
   it('keeps the reason for closing a subscription nobody owns, and stops asking about it', async () => {

@@ -194,8 +194,11 @@ function applySnapshot(db: Db, id: string, remote: RemoteSubscription, env: Env,
   const known = getSubscription(db, id);
   const plan = planForProduct(remote.productId, env);
   const state = stateOf(remote.status);
+  // What an operator closed as over stays as it was closed for as long as Creem shows it cancelled: whose
+  // it is, and at most what it gave. Only a subscription that Creem shows running is open again.
+  const closedOver = known !== null && known.closed_at !== null && state === 'canceled';
   // A subscription belongs to the workspace it was first bound to, until an operator says otherwise.
-  const owner = known?.workspace_id ? workspaceById(db, known.workspace_id) : namedOwner(db, id, remote);
+  const owner = known?.workspace_id ? workspaceById(db, known.workspace_id) : closedOver ? null : namedOwner(db, id, remote);
   const by: 'Creem' | Actor = typeof source === 'string' || owner?.id !== source.workspaceId ? 'Creem' : source.actor;
   const stale = known !== null && seq <= known.lookup_seq;
   // Too late to say what the subscription is. If the newer answer settled nothing either, this one is not the last word.
@@ -211,13 +214,17 @@ function applySnapshot(db: Db, id: string, remote: RemoteSubscription, env: Env,
       const renewingBefore = owner ? renewingSubscriptions(db, owner.id, at) : undefined;
       const stated = Number.isFinite(remote.periodEnd) ? remote.periodEnd : null;
       const paidThrough = known.paid_through === null || stated === null ? known.paid_through : Math.min(known.paid_through, stated);
+      // An operator confirmed the owner and what it is worth was to be read from Creem: that cannot be done while
+      // the product is not a configured plan. As long as Creem says there is paid time on it, it is asked again.
+      const stillOwed = known.needs_recheck === 1 && (stated ?? known.period_end ?? 0) > at;
+      if (stillOwed) console.error(`[quotesign:billing] subscription ${id} is cancelled on product ${remote.productId ?? '?'}, which is not a configured plan; what it still gives cannot be worked out — check CREEM_PRODUCT_PRO / CREEM_PRODUCT_BUSINESS, or close it with npm run billing:resolve`);
       // (Whose it is stays in dispute if it was: the time left on it still goes to somebody.)
       db.prepare(
         `UPDATE billing_subscriptions
-            SET state = 'canceled', period_end = COALESCE(?, period_end), paid_through = ?, event_at = ?, lookup_seq = ?, needs_recheck = 0,
+            SET state = 'canceled', period_end = COALESCE(?, period_end), paid_through = ?, event_at = ?, lookup_seq = ?, needs_recheck = ?,
                 unresolved = CASE WHEN disputed_workspace_id IS NOT NULL THEN 'owner' END, pending_plan = NULL, pending_since = NULL
           WHERE id = ?`,
-      ).run(stated, paidThrough, at, seq, id);
+      ).run(stated, paidThrough, at, seq, stillOwed ? 1 : 0, id);
       if (owner) refreshEntitlement(db, owner.id, at, by, renewingBefore);
       return { outcome: 'recorded', workspaceId: owner?.id ?? null };
     }
@@ -244,12 +251,13 @@ function applySnapshot(db: Db, id: string, remote: RemoteSubscription, env: Env,
   // decided: an answer that merely leaves the workspace out settles nothing.
   const standing = remote.workspaceId === null && known?.disputed_workspace_id ? (workspaceById(db, known.disputed_workspace_id)?.id ?? null) : null;
   // An operator's word ends it for good: the owner they confirmed, or — for as long as it stays over — that it is over.
-  const decided = Boolean(known?.owner_confirmed_at) || (known?.closed_at != null && state === 'canceled');
+  const decided = Boolean(known?.owner_confirmed_at) || closedOver;
   const claimant = decided ? null : (otherClaimant(db, id, remote, owner?.id ?? null) ?? standing);
   // While it is in dispute, a subscription gives the workspace that has it no more than it did before:
   // not a higher plan, not more time. (`period_end` is still what Creem states, so the dispute is known to
   // matter for as long as somebody has paid time on it.) What Creem says in full is recorded once the dispute is over.
-  const held = claimant !== null && known !== null && owner !== null;
+  // The same goes for a subscription an operator closed as over (a mark left for one that was never on record gives nothing).
+  const held = known !== null && ((claimant !== null && owner !== null) || closedOver);
   const granted = held && known.plan !== null && RANK[known.plan] < RANK[plan] ? known.plan : plan;
   const stated = paidThroughOf(state, periodEnd);
   const paidThrough = !held ? stated : known.plan === null || known.paid_through === null || stated === null ? null : Math.min(known.paid_through, stated);
@@ -644,7 +652,9 @@ export async function startPlanChange(
       // customer is sent to the checkout only if the records still say that there is something to buy.
       await bringUpToDate(db, initial.id, source, env, fetchImpl, now);
       const second = standing();
-      if (second.kind === 'upgrade') throw new AppError('billing_unresolved');
+      // A lesser plan was paid for meanwhile (another tab): that is what the customer is told. The plan asked
+      // for here is an upgrade of that subscription now, which they can ask for from the billing page.
+      if (second.kind === 'upgrade') return { kind: 'reconciled', plan: effectivePlan(second.workspace, clock()) as PaidPlan };
       if (second.kind !== 'sell') return second;
       db.prepare(
         `INSERT INTO billing_checkouts (workspace_id, plan, url, created_at, product) VALUES (?, ?, ?, ?, ?)

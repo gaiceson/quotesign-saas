@@ -84,14 +84,8 @@ export function openBillingItems(db: Db, now: number = Date.now()): OpenBillingI
  * in Creem (`over`) until the rest fits.
  */
 export function crowdedWorkspaces(db: Db, now: number = Date.now()): { workspaceId: string; subscriptions: { id: string; state: string | null }[] }[] {
-  const owners = db
-    .prepare(
-      `SELECT workspace_id AS id FROM billing_subscriptions WHERE workspace_id IS NOT NULL
-       UNION SELECT workspace_id FROM billing_events WHERE outcome = 'pending' AND workspace_id IS NOT NULL
-       UNION SELECT workspace_hint FROM billing_events WHERE outcome = 'pending' AND workspace_hint IS NOT NULL
-       ORDER BY 1`,
-    )
-    .all() as { id: string }[];
+  // Every workspace, by the same rule a purchase uses: owners, workspaces that notices name, and claimants in a dispute alike.
+  const owners = db.prepare('SELECT id FROM workspaces ORDER BY id').all() as { id: string }[];
   return owners
     .map(({ id }) => ({ workspaceId: id, subscriptions: subscriptionsToCheck(db, id, now).map((sub) => ({ id: sub, state: getSubscription(db, sub)?.state ?? null })) }))
     .filter((w) => w.subscriptions.length > RECONCILE_LIMIT);
@@ -143,7 +137,7 @@ export function resolveSubscription(db: Db, subscriptionId: string, resolution: 
       if (resolution.kind === 'over') {
         db.prepare(
           `UPDATE billing_subscriptions
-              SET state = 'canceled', unresolved = NULL, disputed_workspace_id = NULL, pending_plan = NULL, pending_since = NULL, lookup_seq = ?, closed_at = ?,
+              SET state = 'canceled', unresolved = NULL, disputed_workspace_id = NULL, pending_plan = NULL, pending_since = NULL, needs_recheck = 0, lookup_seq = ?, closed_at = ?,
                   paid_through = CASE WHEN paid_through IS NULL OR period_end IS NULL THEN paid_through ELSE MIN(paid_through, period_end) END
             WHERE id = ?`,
         ).run(seq, now, subscriptionId);
@@ -171,6 +165,8 @@ export function resolveSubscription(db: Db, subscriptionId: string, resolution: 
                   unresolved = CASE WHEN unresolved = 'owner' THEN NULL ELSE unresolved END
             WHERE id = ?`,
         ).run(target, now, seq, subscriptionId);
+        // A checkout that is still open for the plan this subscription was bought as has been used.
+        if (known.plan) db.prepare('DELETE FROM billing_checkouts WHERE workspace_id = ? AND plan = ?').run(target, known.plan);
         if (previous && previous !== target) {
           if (subscriptionsOf(db, previous).length > 0) refreshEntitlement(db, previous, now, 'QuoteSign');
           else {
