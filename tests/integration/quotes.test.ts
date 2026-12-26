@@ -383,11 +383,14 @@ describe('editing and sending', () => {
     expect(recordView(db, opened, '198.51.100.99', NOW + 240_000)).toBe(false);
     expect(detailOf(db, s).quote.view_count).toBe(0);
 
+    // The new recipient's first view counts even from the address the first one used a moment ago (same office, same NAT).
     const fresh = resolveQuote(db, quoteLink(db, d.quote).split('/q/')[1]!)!;
-    expect(recordView(db, fresh, '203.0.113.50', NOW + 300_000)).toBe(true);
+    expect(recordView(db, fresh, '198.51.100.24', NOW + 300_000)).toBe(true);
+    expect(recordView(db, fresh, '198.51.100.24', NOW + 301_000)).toBe(false);
     requestRevision(db, { token: quoteLink(db, d.quote).split('/q/')[1]!, comment: 'Can we start in May?', ip: '203.0.113.50', now: NOW + 360_000 });
     expect(lastRevisionRequest(db, detailOf(db, s).quote)).toMatchObject({ comment: 'Can we start in May?', recipient_gen: 2 });
     expect(detailOf(db, s).quote).toMatchObject({ status: 'revision_requested', view_count: 1, first_viewed_at: NOW + 300_000 });
+    expect(outbox(db, 'quote_viewed')).toHaveLength(2);
   });
 
   it('does not count a view through a link that was regenerated after the page was loaded', async () => {

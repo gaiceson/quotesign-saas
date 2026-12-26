@@ -7,7 +7,7 @@ import { CLIENT_LINK } from '@/lib/email/send';
 import { sha256Hex } from '@/lib/tokens';
 import { MAX_SIGNATURE_BYTES, MIN_SIGNATURE_INK, VIEW_WINDOW_SEC, buildSnapshot, parseSignatureImage, parseSnapshot, recordView, requestRevision, verifySignature } from '@/lib/services/portal';
 import { archiveQuote, countActiveQuotes, resolveQuote, sendQuote, updateQuote } from '@/lib/services/quotes';
-import { DAY, EXE, JPG, NOW, PNG, SIGNATURE, accept, addonId, count, dataUrl, detailOf, expectCode, makePng, makeScenario, outbox, pngChunk, PNG_SIGNATURE, quoteInput, testDb, type Scenario } from '../helpers';
+import { DAY, EXE, JPG, NOW, PNG, SIGNATURE, accept, addonId, count, dataUrl, detailOf, expectCode, makePng, makeRgbPng, makeScenario, outbox, pngChunk, PNG_SIGNATURE, quoteInput, RGB_INK, testDb, type Scenario } from '../helpers';
 
 let db: Db;
 beforeEach(() => {
@@ -143,6 +143,14 @@ describe('signature image', () => {
     expect(() => parseSignatureImage(stroke([22, 32, 46, 255], MIN_SIGNATURE_INK))).not.toThrow();
     expect(() => parseSignatureImage(stroke([0, 0, 160, 255], 200))).not.toThrow();
     expect(() => parseSignatureImage(stroke([0, 0, 0, 128], 200))).not.toThrow();
+  });
+
+  it('rejects a signature whose ink a tRNS chunk can make invisible', async () => {
+    // An RGB image with a dark stroke is a signature …
+    expect(parseSignatureImage(dataUrl(makeRgbPng())).length).toBeGreaterThan(0);
+    // … unless the file also declares a colour transparent (here: the stroke itself).
+    await expectCode(() => parseSignatureImage(dataUrl(makeRgbPng(600, 180, RGB_INK))), 'signature_invalid');
+    await expectCode(() => parseSignatureImage(dataUrl(makeRgbPng(600, 180, [255, 255, 255]))), 'signature_invalid');
   });
 
   it('rejects PNG variants the signature pad never produces, since their ink cannot be checked', async () => {

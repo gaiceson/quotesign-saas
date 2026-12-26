@@ -204,7 +204,7 @@ export async function updateBrandingAction(form: FormData): Promise<void> {
   const logo = form.get('logo');
   const res = await attempt(async () => {
     if (logo instanceof File && logo.size > MAX_LOGO_BYTES) throw new AppError('logo_invalid');
-    updateBranding(getDb(), ctx.workspace, actor, {
+    await updateBranding(getDb(), ctx.workspace, actor, {
       color: field(form, 'color'),
       logo: logo instanceof File && logo.size > 0 ? new Uint8Array(await logo.arrayBuffer()) : null,
       removeLogo: form.get('removeLogo') === 'on',

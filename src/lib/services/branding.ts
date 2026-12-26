@@ -4,6 +4,7 @@ import { newId } from '../ids';
 import { logAudit } from '../audit';
 import { limitsFor } from '../plans';
 import { requireText } from '../validate';
+import { decodesFully } from '../files/decode';
 import { inspectJpeg, inspectPng } from '../files/image';
 import { detectFileType } from '../files/magic';
 import { deleteFile, readFile, saveFile, storageKey } from '../files/storage';
@@ -33,12 +34,12 @@ export function renameWorkspace(db: Db, workspaceId: string, nameRaw: unknown, n
 }
 
 /** Brand settings (Pro and Business): accent colour and logo on the client portal and certificate. */
-export function updateBranding(
+export async function updateBranding(
   db: Db,
   workspace: WorkspaceRow,
   actor: Actor,
   input: { color: string; logo?: Uint8Array | null; removeLogo?: boolean },
-): void {
+): Promise<void> {
   if (!limitsFor(workspace).branding) throw new AppError('plan_required');
   const color = input.color.trim();
   if (color && !COLOR_RE.test(color)) throw new AppError('color_invalid');
@@ -49,9 +50,11 @@ export function updateBranding(
   if (input.logo && input.logo.byteLength > 0) {
     if (input.logo.byteLength > MAX_LOGO_BYTES) throw new AppError('logo_invalid');
     const mime = detectFileType(input.logo);
-    // Magic bytes pick the format; the file must then be a picture a browser can really decode.
+    // Magic bytes pick the format; the file must then be well-formed and within the size limits,
+    // and finally a picture that a real decoder can decode to the last pixel.
     const image = mime === 'image/png' ? inspectPng(input.logo, LOGO_LIMITS) : mime === 'image/jpeg' ? inspectJpeg(input.logo, LOGO_LIMITS) : null;
     if ((mime !== 'image/png' && mime !== 'image/jpeg') || !image) throw new AppError('logo_invalid');
+    if (!(await decodesFully(input.logo, LOGO_LIMITS.maxDimension ** 2))) throw new AppError('logo_invalid');
     stale = logoKey;
     logoKey = storageKey(workspace.id, newId());
     logoMime = mime;

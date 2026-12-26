@@ -31,7 +31,8 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
   const path = quotePath(db, quote);
   const when = (ms: number | null) => (ms === null ? d.common.none : `${formatDateTime(ms)} UTC`);
   const editable = !archived && quote.status !== 'accepted';
-  const email = clientEmailState(db, quote.id);
+  const email = clientEmailState(db, quote);
+  const emailReason = email?.state === 'canceled' && email.reason ? ((t.emailReason as Record<string, string>)[email.reason] ?? email.reason) : null;
   const action = (fn: (form: FormData) => Promise<void>, label: string, cls = 'btn btn-ghost btn-sm') => (
     <form action={fn}>
       <input type="hidden" name="id" value={quote.id} />
@@ -152,7 +153,8 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
                 <dt>{t.clientEmail}</dt>
                 <dd data-testid="client-email-state" data-state={email.state}>
                   {t.emailState[email.state]}
-                  {email.state === 'canceled' && email.reason ? ` (${email.reason})` : ''} · {formatDateTime(email.at)} UTC
+                  {emailReason ? ` (${emailReason})` : ''}
+                  {email.at !== null ? ` · ${formatDateTime(email.at)} UTC` : ''}
                 </dd>
               </div>
             )}
@@ -168,7 +170,7 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
               <p className="small muted" style={{ margin: 0 }}>
                 {formatDateTime(r.created_at)} UTC · {r.author || quote.client_name} · {t.revisionNo} {r.quote_revision}
                 {r.ip ? ` · ${r.ip}` : ''}
-                {r.recipient_gen !== quote.recipient_gen && (
+                {r.recipient_gen > 0 && r.recipient_gen !== quote.recipient_gen && (
                   <>
                     {' '}
                     <span className="tag" data-testid="previous-recipient">

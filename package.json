@@ -15,7 +15,8 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "db:migrate": "tsx scripts/migrate.ts",
-    "db:seed": "tsx scripts/seed.ts"
+    "db:seed": "tsx scripts/seed.ts",
+    "cron:daily": "node --env-file=.env scripts/cron-daily.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
@@ -23,6 +24,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",
+    "sharp": "^0.35.6",
     "tsx": "^4.23.16"
   },
   "devDependencies": {
@@ -33,7 +35,6 @@
     "@types/react-dom": "^19.3.0",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.5.3",
-    "sharp": "^0.35.6",
     "typescript": "~6.0",
     "vitest": "^5.1.2"
   },

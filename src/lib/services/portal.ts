@@ -36,8 +36,9 @@ export function recordView(db: Db, ctx: PortalContext, ip: string, now: number =
       // another client): whatever they loaded, it is not a view of the current quote.
       if (quote.token_version !== ctx.quote.token_version || quote.recipient_gen !== ctx.quote.recipient_gen) return false;
       if (quote.status !== 'sent' && quote.status !== 'viewed' && quote.status !== 'revision_requested') return false;
-      // Keyed by delivery too: opening a re-sent quote counts even right after viewing the previous version.
-      if (!rateLimit(db, `view:${quote.id}:${quote.sent_at ?? 0}:${ip}`, 1, VIEW_WINDOW_SEC, now).ok) return false;
+      // Keyed by delivery and recipient too: opening a re-sent quote counts even right after viewing the
+      // previous version, and a new recipient's first view counts even from the IP the earlier one used.
+      if (!rateLimit(db, `view:${quote.id}:${quote.sent_at ?? 0}:${quote.recipient_gen}:${ip}`, 1, VIEW_WINDOW_SEC, now).ok) return false;
       const row = db
         .prepare(
           `UPDATE quotes SET view_count = view_count + 1, first_viewed_at = COALESCE(first_viewed_at, ?), last_viewed_at = ?,

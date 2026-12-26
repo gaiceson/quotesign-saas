@@ -14,6 +14,32 @@ function addColumn(db: Database.Database, table: string, column: string, definit
 }
 
 /**
+ * A revision request recorded before recipients were tracked belongs to whoever the quote was
+ * addressed to at the time. If the quote was edited or its link replaced afterwards, that may no
+ * longer be the current client: such a request gets generation 0, which the workspace still sees
+ * and no client is ever shown.
+ */
+function hideUnattributedRevisions(db: Database.Database): void {
+  db.exec(`
+    UPDATE quote_revisions SET recipient_gen = 0
+     WHERE recipient_gen = 1
+       AND (SELECT q.recipient_gen FROM quotes q WHERE q.id = quote_revisions.quote_id) = 1
+       AND EXISTS (SELECT 1 FROM audit_logs a
+                    WHERE a.entity_type = 'quote' AND a.entity_id = quote_revisions.quote_id
+                      AND a.action IN ('quote.updated','quote.link_regenerated') AND a.created_at >= quote_revisions.created_at)
+  `);
+}
+
+/**
+ * Paid plans used to have no end date unless they were cancelled. Every plan that billing granted
+ * gets one: a month plus a week from its last billing event; the next renewal moves it forward.
+ * (A plan an operator set by hand, with no billing event at all, is left alone.)
+ */
+function endOpenEndedPlans(db: Database.Database): void {
+  db.exec(`UPDATE workspaces SET plan_expires_at = billing_event_at + 38 * 86400000 WHERE plan <> 'free' AND plan_expires_at IS NULL AND billing_event_at > 0`);
+}
+
+/**
  * Ordered, append-only migrations. Index + 1 is stored in PRAGMA user_version.
  * Never edit a released entry: installations that already ran it will not run it again.
  */
@@ -185,22 +211,49 @@ export const MIGRATIONS: Migration[] = [
 
   // 2 ── recipient generations, link-free outbox, subscription ledger
   (db) => {
+    const now = Date.now();
+    const note = db.prepare(
+      `INSERT INTO audit_logs (workspace_id, actor_type, actor_label, action, entity_type, entity_id, detail, created_at)
+       VALUES (?, 'system', 'QuoteSign', 'billing.plan_changed', 'workspace', ?, ?, ?)`,
+    );
+
     // Who a quote is addressed to. Bumped when the client changes, so the previous
     // recipient's comments, views and pending emails never reach the new one.
     addColumn(db, 'quotes', 'recipient_gen', 'INTEGER NOT NULL DEFAULT 1');
     addColumn(db, 'quote_revisions', 'recipient_gen', 'INTEGER NOT NULL DEFAULT 1');
+    hideUnattributedRevisions(db);
     // Emails about a quote are tied to it and to the recipient they were written for.
     // Their stored body holds a placeholder instead of the client link.
     // (addColumn tolerates the pre-release build that created quote_id together with the table.)
     addColumn(db, 'email_outbox', 'quote_id', 'TEXT');
     addColumn(db, 'email_outbox', 'recipient_gen', 'INTEGER');
-    db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_outbox_quote ON email_outbox(quote_id, template, id);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_outbox_quote ON email_outbox(quote_id, template, id)');
 
-      -- A subscription that ended up on several workspaces stays with the first of them.
-      UPDATE workspaces SET billing_subscription_id = NULL, plan = 'free', plan_status = 'none', plan_expires_at = NULL
-       WHERE billing_subscription_id IS NOT NULL
-         AND rowid NOT IN (SELECT MIN(rowid) FROM workspaces WHERE billing_subscription_id IS NOT NULL GROUP BY billing_subscription_id);
+    // A subscription pays for one workspace. Where several claim the same one, it stays with the
+    // workspace that is actually running on it (a paid, running plan first, then the most recent
+    // billing event); the others fall back to Free, and their audit log says why.
+    const claims = db
+      .prepare(
+        `SELECT id, plan, plan_status, billing_subscription_id AS sub FROM workspaces
+         WHERE billing_subscription_id IN (SELECT billing_subscription_id FROM workspaces WHERE billing_subscription_id IS NOT NULL GROUP BY 1 HAVING COUNT(*) > 1)
+         ORDER BY billing_subscription_id, (plan <> 'free' AND plan_status IN ('active','canceling')) DESC, billing_event_at DESC, rowid`,
+      )
+      .all() as { id: string; plan: string; plan_status: string; sub: string }[];
+    const release = db.prepare(`UPDATE workspaces SET billing_subscription_id = NULL, plan = 'free', plan_status = 'none', plan_expires_at = NULL WHERE id = ?`);
+    let owner = '';
+    let owned = '';
+    for (const claim of claims) {
+      if (claim.sub !== owned) {
+        owned = claim.sub;
+        owner = claim.id;
+        continue;
+      }
+      release.run(claim.id);
+      note.run(claim.id, claim.id, `${claim.plan} → free (upgrade: subscription ${claim.sub} was also recorded for workspace ${owner}, which keeps it; this workspace had status "${claim.plan_status}")`, now);
+      console.warn(`[quotesign:migrate] subscription ${claim.sub} was claimed by several workspaces; ${owner} keeps it, ${claim.id} (${claim.plan}) was reset to Free`);
+    }
+
+    db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_subscription ON workspaces(billing_subscription_id) WHERE billing_subscription_id IS NOT NULL;
 
       -- Every subscription ever seen: its owner (fixed once known) and its latest lifecycle state,
@@ -220,35 +273,33 @@ export const MIGRATIONS: Migration[] = [
                CASE WHEN plan_status IN ('active','canceling','canceled','paused','expired') THEN plan_status ELSE 'active' END,
                billing_event_at, NULL, billing_event_at
           FROM workspaces WHERE billing_subscription_id IS NOT NULL;
-
-      -- Paid plans used to have no end date unless they were cancelled. Give running subscriptions
-      -- one month plus a week from their last billing event; the next renewal moves it forward.
-      UPDATE workspaces SET plan_expires_at = billing_event_at + 38 * 86400000
-       WHERE plan <> 'free' AND plan_expires_at IS NULL AND billing_subscription_id IS NOT NULL AND plan_status IN ('active','canceling');
     `);
+    endOpenEndedPlans(db);
   },
+
   // 3 ── remove client links that earlier versions stored in the outbox
   (db) => {
     const rows = db.prepare(`SELECT id, body, status FROM email_outbox WHERE body LIKE '%/q/%'`).all() as { id: number; body: string; status: string }[];
-    const known = db.prepare('SELECT recipient_gen FROM quotes WHERE id = ?');
     const finish = db.prepare('UPDATE email_outbox SET body = ? WHERE id = ?');
-    const relink = db.prepare('UPDATE email_outbox SET body = ?, quote_id = ?, recipient_gen = ? WHERE id = ?');
-    const cancel = db.prepare(`UPDATE email_outbox SET body = ?, status = 'canceled', error = 'quote deleted' WHERE id = ?`);
+    // An email still waiting to go out was written for the quote, link and recipient of its time, and
+    // nothing in it says reliably which those were. It is never sent late: the sender sends the quote again.
+    const cancel = db.prepare(`UPDATE email_outbox SET body = ?, status = 'canceled', error = 'upgrade' WHERE id = ?`);
     for (const row of rows) {
-      const links = row.body.match(CLIENT_LINK_RE);
-      if (!links) continue;
       const scrubbed = row.body.replace(CLIENT_LINK_RE, '/q/[link removed]');
-      if (row.status !== 'queued' && row.status !== 'failed') {
-        finish.run(scrubbed, row.id);
-        continue;
-      }
-      // Still waiting to go out: tie it to its quote, so it is delivered with the link that is
-      // valid then (or not at all), exactly like an email queued by this version.
-      const quoteId = links[0].slice('/q/'.length, '/q/'.length + 22);
-      const quote = known.get(quoteId) as { recipient_gen: number } | undefined;
-      const body = row.body.replace(new RegExp(`https?://[^\\s/]+${CLIENT_LINK_RE.source}`, 'g'), CLIENT_LINK_PLACEHOLDER);
-      if (quote && body.search(CLIENT_LINK_RE) === -1) relink.run(body, quoteId, quote.recipient_gen, row.id);
-      else cancel.run(scrubbed, row.id);
+      if (scrubbed === row.body) continue;
+      if (row.status === 'queued' || row.status === 'failed') cancel.run(scrubbed, row.id);
+      else finish.run(scrubbed, row.id);
     }
+  },
+
+  // 4 ── retry schedule for cancelling replaced subscriptions; repairs for databases upgraded by the pre-release build
+  (db) => {
+    addColumn(db, 'billing_subscriptions', 'cancel_attempts', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn(db, 'billing_subscriptions', 'cancel_next_at', 'INTEGER NOT NULL DEFAULT 0');
+    // The pre-release form of migration 3 tied waiting emails to a quote by the first link found in
+    // their text. That is not trustworthy, so whatever it left waiting is not sent.
+    db.exec(`UPDATE email_outbox SET status = 'canceled', error = 'upgrade' WHERE status IN ('queued','failed') AND quote_id IS NOT NULL`);
+    hideUnattributedRevisions(db);
+    endOpenEndedPlans(db);
   },
 ];

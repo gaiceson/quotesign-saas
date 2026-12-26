@@ -3,7 +3,7 @@ import type { Db } from '@/lib/db';
 import { listAudit } from '@/lib/audit';
 import { getBranding, readLogo, renameWorkspace, updateBranding } from '@/lib/services/branding';
 import sharp from 'sharp';
-import { EXE, expectCode, JPG, jpgClaiming, makePng, makeTenant, PNG, reload, setPlan, testDb } from '../helpers';
+import { EXE, expectCode, JPG, jpgClaiming, jpgCutScan, jpgGarbledScan, makeIndexedPng, makePng, makeRgbPng, makeTenant, PNG, reload, RGB_INK, setPlan, testDb } from '../helpers';
 
 let db: Db;
 beforeEach(() => {
@@ -15,14 +15,14 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
     const free = await makeTenant(db);
     const pro = await makeTenant(db, { plan: 'pro' });
     await expectCode(() => updateBranding(db, free.workspace, free.actor, { color: '#112233' }), 'plan_required');
-    updateBranding(db, pro.workspace, pro.actor, { color: '#112233', logo: JPG });
+    await updateBranding(db, pro.workspace, pro.actor, { color: '#112233', logo: JPG });
     expect(getBranding(reload(db, pro).workspace)).toEqual({ color: '#112233', hasLogo: true });
     expect(readLogo(reload(db, pro).workspace)).toMatchObject({ mime: 'image/jpeg' });
   });
 
   it('stores a validated colour and logo on Business', async () => {
     const t = await makeTenant(db, { plan: 'business' });
-    updateBranding(db, t.workspace, t.actor, { color: '#AABBCC', logo: PNG });
+    await updateBranding(db, t.workspace, t.actor, { color: '#AABBCC', logo: PNG });
     const ws = reload(db, t).workspace;
     expect(getBranding(ws)).toEqual({ color: '#aabbcc', hasLogo: true });
     expect(readLogo(ws)).toMatchObject({ mime: 'image/png' });
@@ -54,7 +54,10 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
     ['a JPG that is only headers, without picture data', () => Buffer.concat([JPG.subarray(0, JPG.indexOf(Buffer.from([0xff, 0xda]))), Buffer.from([0xff, 0xd9])])],
     ['a JPG with a script appended', () => Buffer.concat([JPG, Buffer.from('<script>alert(1)</script>')])],
     ['a JPG taller than 2000 pixels', () => jpgClaiming(100, 2001)],
-    ['an indexed PNG without a palette', () => Buffer.concat([PNG.subarray(0, 25), Buffer.from([3]), PNG.subarray(26)])],
+    ['an indexed PNG without a palette', () => makeIndexedPng(false)],
+    // Well-formed as far as markers and lengths go; only a decoder finds the picture is damaged.
+    ['a JPG whose picture data stops half way', () => jpgCutScan()],
+    ['a JPG whose picture data was overwritten', () => jpgGarbledScan()],
   ])('rejects %s as a logo', async (_label, file) => {
     const t = await makeTenant(db, { plan: 'business' });
     await expectCode(() => updateBranding(db, t.workspace, t.actor, { color: '', logo: file() }), 'logo_invalid');
@@ -63,9 +66,14 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
 
   it('accepts logos up to 2000 pixels a side', async () => {
     const t = await makeTenant(db, { plan: 'business' });
-    updateBranding(db, t.workspace, t.actor, { color: '', logo: makePng(2000, 8) });
+    await updateBranding(db, t.workspace, t.actor, { color: '', logo: makePng(2000, 8) });
+    // Unusual but valid files are fine as logos: with a palette, or with a transparent colour.
+    for (const logo of [makeIndexedPng(true), makeRgbPng(64, 24, RGB_INK), JPG]) {
+      await updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo });
+      expect(readLogo(reload(db, t).workspace)!.bytes.equals(logo)).toBe(true);
+    }
     const photo = await sharp({ create: { width: 2000, height: 2000, channels: 3, background: '#1f4e79' } }).jpeg({ progressive: true }).toBuffer();
-    updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: photo });
+    await updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: photo });
     expect(readLogo(reload(db, t).workspace)).toMatchObject({ mime: 'image/jpeg' });
     expect(readLogo(reload(db, t).workspace)!.bytes.equals(photo)).toBe(true);
     await expectCode(async () => updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: await sharp({ create: { width: 2001, height: 10, channels: 3, background: '#1f4e79' } }).jpeg().toBuffer() }), 'logo_invalid');
@@ -73,14 +81,14 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
 
   it('removes the logo on request and hides branding after a downgrade', async () => {
     const t = await makeTenant(db, { plan: 'business' });
-    updateBranding(db, t.workspace, t.actor, { color: '#aabbcc', logo: PNG });
+    await updateBranding(db, t.workspace, t.actor, { color: '#aabbcc', logo: PNG });
     setPlan(db, t.workspace.id, 'free');
     const downgraded = reload(db, t).workspace;
     expect(getBranding(downgraded)).toEqual({ color: null, hasLogo: false });
     expect(readLogo(downgraded)).toBeNull();
 
     setPlan(db, t.workspace.id, 'business');
-    updateBranding(db, reload(db, t).workspace, t.actor, { color: '', removeLogo: true });
+    await updateBranding(db, reload(db, t).workspace, t.actor, { color: '', removeLogo: true });
     expect(getBranding(reload(db, t).workspace)).toEqual({ color: null, hasLogo: false });
   });
 

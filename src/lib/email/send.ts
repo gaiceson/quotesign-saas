@@ -81,6 +81,9 @@ function claimRetry(db: Db, id: number, now: number): OutboxRow | null {
 }
 
 /** Emails addressed to the client of a quote; the others go to the workspace's own members. */
+/** Why an email was not sent after all. Stored in `email_outbox.error`; shown translated on the quote page. */
+export type EmailCancelReason = 'quote_deleted' | 'quote_archived' | 'recipient_changed' | 'not_awaiting_signature' | 'quote_expired' | 'replaced' | 'not_signed' | 'upgrade';
+
 const CLIENT_TEMPLATES: ReadonlySet<string> = new Set<EmailTemplate>(['quote_sent', 'quote_signed_copy']);
 
 /**
@@ -90,23 +93,23 @@ const CLIENT_TEMPLATES: ReadonlySet<string> = new Set<EmailTemplate>(['quote_sen
  * somebody else, the invitation can no longer be acted on (signed, expired,
  * awaiting the seller after a revision request) or a newer invitation exists.
  */
-function prepare(db: Db, row: OutboxRow, env: Env, now: number): { text: string } | { cancel: string } {
+function prepare(db: Db, row: OutboxRow, env: Env, now: number): { text: string } | { cancel: EmailCancelReason } {
   if (!row.quote_id) return { text: row.body };
   const quote = db.prepare('SELECT id, status, token_version, recipient_gen, client_email, valid_until, archived_at FROM quotes WHERE id = ?').get(row.quote_id) as
     | { id: string; status: string; token_version: number; recipient_gen: number; client_email: string; valid_until: string | null; archived_at: number | null }
     | undefined;
-  if (!quote) return { cancel: 'quote deleted' };
-  if (quote.archived_at !== null) return { cancel: 'quote archived' };
+  if (!quote) return { cancel: 'quote_deleted' };
+  if (quote.archived_at !== null) return { cancel: 'quote_archived' };
   if (CLIENT_TEMPLATES.has(row.template) && (quote.recipient_gen !== row.recipient_gen || quote.client_email.toLowerCase() !== row.to_email.toLowerCase())) {
-    return { cancel: 'recipient changed' };
+    return { cancel: 'recipient_changed' };
   }
   if (row.template === 'quote_sent') {
-    if (quote.status !== 'sent' && quote.status !== 'viewed') return { cancel: 'quote no longer awaits a signature' };
-    if (isPastDate(quote.valid_until, todayIso(now))) return { cancel: 'quote expired' };
+    if (quote.status !== 'sent' && quote.status !== 'viewed') return { cancel: 'not_awaiting_signature' };
+    if (isPastDate(quote.valid_until, todayIso(now))) return { cancel: 'quote_expired' };
     const newer = db.prepare(`SELECT 1 FROM email_outbox WHERE quote_id = ? AND template = 'quote_sent' AND id > ? AND status <> 'canceled' LIMIT 1`).get(quote.id, row.id);
-    if (newer) return { cancel: 'replaced by a newer email' };
+    if (newer) return { cancel: 'replaced' };
   }
-  if (row.template === 'quote_signed_copy' && quote.status !== 'accepted') return { cancel: 'quote is not signed' };
+  if (row.template === 'quote_signed_copy' && quote.status !== 'accepted') return { cancel: 'not_signed' };
   const link = `${getAppUrl(env)}/q/${signQuoteToken(getSecret(db, env), quote.id, quote.token_version)}`;
   return { text: row.body.split(CLIENT_LINK).join(link) };
 }
@@ -201,16 +204,27 @@ export function refreshPendingEmail<K extends EmailTemplate>(db: Db, quoteId: st
   );
 }
 
-export type ClientEmailState = 'delivered' | 'pending' | 'failed' | 'canceled' | 'not_configured';
+/** `unsent`: the quote was re-addressed and nothing has been emailed to the current client yet. */
+export type ClientEmailState = 'delivered' | 'pending' | 'failed' | 'canceled' | 'not_configured' | 'unsent';
 
 /** What became of the latest email sent to the client of a quote, for the seller's quote page. */
-export function clientEmailState(db: Db, quoteId: string): { state: ClientEmailState; template: string; at: number; reason: string | null } | null {
+export function clientEmailState(
+  db: Db,
+  quote: { id: string; recipient_gen: number },
+  now: number = Date.now(),
+): { state: ClientEmailState; template: string; at: number | null; reason: string | null } | null {
   const row = db
-    .prepare(`SELECT template, status, attempts, error, created_at FROM email_outbox WHERE quote_id = ? AND template IN ('quote_sent','quote_signed_copy') ORDER BY id DESC LIMIT 1`)
-    .get(quoteId) as { template: string; status: string; attempts: number; error: string | null; created_at: number } | undefined;
+    .prepare(
+      `SELECT template, status, attempts, error, recipient_gen, created_at FROM email_outbox
+       WHERE quote_id = ? AND template IN ('quote_sent','quote_signed_copy') ORDER BY (recipient_gen = ?) DESC, id DESC LIMIT 1`,
+    )
+    .get(quote.id, quote.recipient_gen) as { template: string; status: string; attempts: number; error: string | null; recipient_gen: number | null; created_at: number } | undefined;
   if (!row) return null;
+  // Whatever was sent to an earlier recipient says nothing about the current one.
+  if (row.recipient_gen !== quote.recipient_gen) return { state: 'unsent', template: 'quote_sent', at: null, reason: null };
+  const givenUp = row.attempts >= MAX_EMAIL_ATTEMPTS || row.created_at <= now - RETRY_WINDOW_MS;
   const state: ClientEmailState =
-    row.status === 'sent' ? 'delivered' : row.status === 'logged' ? 'not_configured' : row.status === 'canceled' ? 'canceled' : row.status === 'failed' && row.attempts >= MAX_EMAIL_ATTEMPTS ? 'failed' : 'pending';
+    row.status === 'sent' ? 'delivered' : row.status === 'logged' ? 'not_configured' : row.status === 'canceled' ? 'canceled' : givenUp ? 'failed' : 'pending';
   return { state, template: row.template, at: row.created_at, reason: row.error };
 }
 

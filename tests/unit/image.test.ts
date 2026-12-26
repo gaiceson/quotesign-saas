@@ -1,8 +1,9 @@
 import { crc32 as zlibCrc32, deflateSync } from 'node:zlib';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
+import { decodesFully } from '@/lib/files/decode';
 import { crc32, inspectJpeg, inspectPng } from '@/lib/files/image';
-import { JPG, jpgClaiming, makePng, pngChunk, PNG_SIGNATURE } from '../helpers';
+import { JPG, jpgClaiming, jpgCutScan, jpgGarbledScan, makeIndexedPng, makePng, makeRgbPng, pngChunk, PNG_SIGNATURE, RGB_INK } from '../helpers';
 
 const LIMITS = { maxDimension: 2000, maxDecodedBytes: 8 * 1024 * 1024 };
 
@@ -170,7 +171,35 @@ describe('inspectPng', () => {
     expect(inspectPng(file(), LIMITS)).toBeNull();
   });
 
+  it('does not count ink when a tRNS chunk can make any of it transparent', async () => {
+    // Without the chunk every dark pixel is there to see.
+    expect(inspectPng(makeRgbPng(), LIMITS)).toEqual({ width: 600, height: 180, ink: 120 });
+    // With it, the "stroke" is the transparent colour: a real decoder shows nothing at all.
+    const invisible = makeRgbPng(600, 180, RGB_INK);
+    expect(inspectPng(invisible, LIMITS)).toEqual({ width: 600, height: 180, ink: null });
+    const { data, info } = await sharp(invisible).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    expect(info.channels).toBe(4);
+    let opaqueDark = 0;
+    for (let i = 0; i < data.length; i += 4) if (data[i]! < 128 && data[i + 3]! > 0) opaqueDark += 1;
+    expect(opaqueDark).toBe(0);
+    // The same holds whichever colour it names, and for greyscale.
+    expect(inspectPng(makeRgbPng(600, 180, [255, 255, 255]), LIMITS)).toMatchObject({ ink: null });
+    expect(inspectPng(png({ width: 5, height: 3, type: 0 }, Buffer.alloc(18), { extra: [pngChunk('tRNS', Buffer.from([0, 0]))] }), LIMITS)).toEqual({ width: 5, height: 3, ink: null });
+    expect(inspectPng(png({ width: 5, height: 3, type: 0 }, Buffer.alloc(18)), LIMITS)).toEqual({ width: 5, height: 3, ink: 15 });
+  });
+
+  it.each<[string, () => Buffer]>([
+    ['two tRNS chunks', () => png({ width: 5, height: 3, type: 0 }, Buffer.alloc(18), { extra: [pngChunk('tRNS', Buffer.from([0, 0])), pngChunk('tRNS', Buffer.from([0, 1]))] })],
+    ['a tRNS chunk after the pixel data', () => Buffer.concat([png({ width: 5, height: 3, type: 0 }, Buffer.alloc(18)).subarray(0, -12), pngChunk('tRNS', Buffer.from([0, 0])), pngChunk('IEND', Buffer.alloc(0))])],
+  ])('rejects %s', (_label, file) => {
+    expect(inspectPng(file(), LIMITS)).toBeNull();
+  });
+
   it('agrees with a real decoder that a palette-less indexed image cannot be shown', async () => {
+    expect(inspectPng(makeIndexedPng(false), LIMITS)).toBeNull();
+    expect(await decodes(makeIndexedPng(false))).toBe(false);
+    expect(inspectPng(makeIndexedPng(true), LIMITS)).toEqual({ width: 4, height: 4, ink: null });
+    expect(await decodes(makeIndexedPng(true))).toBe(true);
     expect(await decodes(png({ width: 5, height: 2, type: 3, depth: 4 }, Buffer.alloc(8), { palette: null }))).toBe(false);
     expect(await decodes(png({ width: 5, height: 2, type: 3, depth: 4 }, Buffer.alloc(8)))).toBe(true);
   });
@@ -296,5 +325,44 @@ describe('inspectJpeg', () => {
     const headersOnly = Buffer.concat([JPG.subarray(0, JPG.indexOf(Buffer.from([0xff, 0xda]))), Buffer.from([0xff, 0xd9])]);
     expect(await decodes(headersOnly)).toBe(false);
     expect(await decodes(JPG.subarray(0, 40))).toBe(false);
+  });
+});
+
+describe('decodesFully (a real decoder reads every pixel)', () => {
+  const MAX = 2000 * 2000;
+  const noise = () => sharp(Buffer.from(Array.from({ length: 96 * 64 * 3 }, (_, i) => (i * 2654435761) >>> 24)), { raw: { width: 96, height: 64, channels: 3 } });
+
+  it.each<[string, () => Buffer | Promise<Buffer>]>([
+    ['the inline JPEG fixture', () => JPG],
+    ['a baseline JPEG', () => noise().jpeg({ quality: 90 }).toBuffer()],
+    ['a progressive JPEG', () => noise().jpeg({ progressive: true }).toBuffer()],
+    ['a JPEG with EXIF and an ICC profile', () => noise().withExif({ IFD0: { Copyright: 'Acme Inc.' } }).withIccProfile('srgb').jpeg().toBuffer()],
+    ['a greyscale JPEG', () => noise().greyscale().jpeg().toBuffer()],
+    ['an RGBA PNG', () => makePng(64, 24)],
+    ['an RGB PNG with a transparent colour', () => makeRgbPng(64, 24, RGB_INK)],
+    ['an indexed PNG', () => makeIndexedPng(true)],
+    ['an interlaced PNG', () => noise().png({ progressive: true }).toBuffer()],
+  ])('accepts %s', async (_label, file) => {
+    expect(await decodesFully(await file(), MAX)).toBe(true);
+  });
+
+  // These pass every structural check (markers, tables, lengths, end marker): only decoding tells.
+  it.each<[string, (file: Buffer) => Buffer]>([
+    ['picture data that stops half way', jpgCutScan],
+    ['overwritten picture data', jpgGarbledScan],
+  ])('rejects a JPEG with %s, which looks well-formed from its structure', async (_label, damage) => {
+    for (const original of [JPG, await noise().jpeg({ quality: 90 }).toBuffer(), await noise().jpeg({ progressive: true }).toBuffer()]) {
+      const file = damage(original);
+      expect(inspectJpeg(file, LIMITS)).not.toBeNull();
+      expect(await decodesFully(file, MAX)).toBe(false);
+    }
+  });
+
+  it('rejects what is not an image, and images larger than allowed', async () => {
+    expect(await decodesFully(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), MAX)).toBe(false);
+    expect(await decodesFully(Buffer.alloc(0), MAX)).toBe(false);
+    expect(await decodesFully(makeIndexedPng(false), MAX)).toBe(false);
+    expect(await decodesFully(makePng(64, 24), 64 * 24)).toBe(true);
+    expect(await decodesFully(makePng(64, 24), 64 * 24 - 1)).toBe(false);
   });
 });

@@ -208,10 +208,10 @@ describe('emails that carry a client link', () => {
   });
 
   it.each([
-    ['its recipient was changed', 'recipient changed', (s: Sent) => void updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientEmail: 'blake@other.example' }), { now: NOW })],
-    ['it was archived', 'quote archived', (s: Sent) => void archiveQuote(db, s.workspace.id, s.actor, s.quoteId, NOW)],
-    ['it was already signed', 'quote no longer awaits a signature', (s: Sent) => void accept(db, s)],
-    ['it was deleted', 'quote deleted', (s: Sent) => void db.prepare('DELETE FROM quotes WHERE id = ?').run(s.quoteId)],
+    ['its recipient was changed', 'recipient_changed', (s: Sent) => void updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientEmail: 'blake@other.example' }), { now: NOW })],
+    ['it was archived', 'quote_archived', (s: Sent) => void archiveQuote(db, s.workspace.id, s.actor, s.quoteId, NOW)],
+    ['it was already signed', 'not_awaiting_signature', (s: Sent) => void accept(db, s)],
+    ['it was deleted', 'quote_deleted', (s: Sent) => void db.prepare('DELETE FROM quotes WHERE id = ?').run(s.quoteId)],
   ])('never delivers a failed invitation late once %s', async (_label, reason, change) => {
     const s = await sentQuote(down());
     change(s);
@@ -230,7 +230,7 @@ describe('emails that carry a client link', () => {
     await sentQuote(down(), { validUntil: '2027-03-11' });
     const result = await retry(ok(), NOW + 2 * DAY);
     expect(result).toMatchObject({ sent: 0, failed: 0, calls: 0 });
-    expect(rows('quote_sent')[0]).toMatchObject({ status: 'canceled', error: 'quote expired' });
+    expect(rows('quote_sent')[0]).toMatchObject({ status: 'canceled', error: 'quote_expired' });
   });
 
   it('delivers only the newest of several pending invitations', async () => {
@@ -241,7 +241,7 @@ describe('emails that carry a client link', () => {
     const result = await retry();
     expect(result).toMatchObject({ sent: 1, failed: 0, calls: 1 });
     expect(rows('quote_sent').map((r) => [r.status, r.error])).toEqual([
-      ['canceled', 'replaced by a newer email'],
+      ['canceled', 'replaced'],
       ['sent', null],
     ]);
   });
@@ -307,32 +307,59 @@ describe('emails that carry a client link', () => {
       asFetch(network),
     );
     await settled();
-    expect(row(id)).toMatchObject({ status: 'canceled', error: 'quote is not signed' });
+    expect(row(id)).toMatchObject({ status: 'canceled', error: 'not_signed' });
     expect(network).toHaveBeenCalledTimes(1);
   });
 
   it('reports what happened to the client email of a quote', async () => {
     const draft = await makeScenario(db, { send: false });
-    expect(clientEmailState(db, draft.quoteId)).toBeNull();
+    expect(clientEmailState(db, draft.detail.quote)).toBeNull();
     const logged = await makeScenario(db);
-    expect(clientEmailState(db, logged.quoteId)).toMatchObject({ state: 'not_configured', template: 'quote_sent' });
+    expect(clientEmailState(db, logged.detail.quote)).toMatchObject({ state: 'not_configured', template: 'quote_sent' });
 
     const delivered = await sentQuote(ok());
-    expect(clientEmailState(db, delivered.quoteId)).toMatchObject({ state: 'delivered', template: 'quote_sent', reason: null });
+    expect(clientEmailState(db, delivered.detail.quote)).toMatchObject({ state: 'delivered', template: 'quote_sent', reason: null });
 
     const pending = await sentQuote(down());
-    expect(clientEmailState(db, pending.quoteId)).toMatchObject({ state: 'pending' });
-    expect(clientEmailState(db, pending.quoteId)!.reason).toContain('503');
+    expect(clientEmailState(db, pending.detail.quote)).toMatchObject({ state: 'pending' });
+    expect(clientEmailState(db, pending.detail.quote)!.reason).toContain('503');
     db.prepare('UPDATE email_outbox SET attempts = ? WHERE quote_id = ?').run(MAX_EMAIL_ATTEMPTS, pending.quoteId);
-    expect(clientEmailState(db, pending.quoteId)).toMatchObject({ state: 'failed' });
+    expect(clientEmailState(db, pending.detail.quote)).toMatchObject({ state: 'failed' });
 
     const canceled = await sentQuote(down());
     archiveQuote(db, canceled.workspace.id, canceled.actor, canceled.quoteId, NOW);
     await retry();
-    expect(clientEmailState(db, canceled.quoteId)).toMatchObject({ state: 'canceled', reason: 'quote archived' });
+    expect(clientEmailState(db, canceled.detail.quote)).toMatchObject({ state: 'canceled', reason: 'quote_archived' });
     expect(emailDeliveryEnabled(RESEND)).toBe(true);
     expect(emailDeliveryEnabled({ EMAIL_DRIVER: 'log' })).toBe(false);
     expect(emailDeliveryEnabled({ EMAIL_DRIVER: 'resend' })).toBe(false);
+  });
+
+  it('reports the email state for the current recipient only', async () => {
+    const s = await sentQuote(ok());
+    expect(clientEmailState(db, s.detail.quote)).toMatchObject({ state: 'delivered' });
+    // Re-addressed without sending: what the previous client received says nothing about the new one.
+    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientName: 'Blake Roe', clientEmail: 'blake@other.example' }), { now: NOW });
+    const readdressed = db.prepare('SELECT id, recipient_gen FROM quotes WHERE id = ?').get(s.quoteId) as { id: string; recipient_gen: number };
+    expect(readdressed.recipient_gen).toBe(2);
+    expect(clientEmailState(db, readdressed)).toEqual({ state: 'unsent', template: 'quote_sent', at: null, reason: null });
+    // Once it is sent to the new client, that email is what counts.
+    resendQuoteEmail(db, s.workspace, s.actor, s.quoteId, NOW);
+    await settled();
+    expect(clientEmailState(db, readdressed)).toMatchObject({ state: 'delivered', at: NOW });
+    expect(outbox(db, 'quote_sent').map((m) => [m.to_email, m.recipient_gen])).toEqual([
+      ['jordan@acme.example', 1],
+      ['blake@other.example', 2],
+    ]);
+  });
+
+  it('stops calling an email pending once it is too old to be retried', async () => {
+    const s = await sentQuote(down());
+    expect(clientEmailState(db, s.detail.quote, NOW + 6 * DAY)).toMatchObject({ state: 'pending' });
+    // A week on, the retry job no longer picks it up — with attempts to spare.
+    expect(clientEmailState(db, s.detail.quote, NOW + 7 * DAY)).toMatchObject({ state: 'failed' });
+    expect(first().attempts).toBeLessThan(MAX_EMAIL_ATTEMPTS);
+    expect(await retry(ok(), NOW + 7 * DAY)).toMatchObject({ sent: 0, calls: 0 });
   });
 
   it('scrubs every client link and nothing else', () => {

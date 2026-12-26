@@ -114,6 +114,7 @@ export function inspectPng(input: Uint8Array, limits: ImageLimits): ImageInfo | 
   let header: { width: number; height: number; depth: number; type: number; interlaced: boolean } | null = null;
   const data: Buffer[] = [];
   let palette = -1;
+  let transparency = false;
   let dataEnded = false;
   let pos = 8;
   let ended = false;
@@ -135,6 +136,10 @@ export function inspectPng(input: Uint8Array, limits: ImageLimits): ImageInfo | 
       // One palette, before the pixel data, in whole RGB entries.
       if (palette >= 0 || data.length > 0 || length === 0 || length % 3 !== 0 || length > 768) return null;
       palette = length / 3;
+    } else if (type === 'tRNS') {
+      // Transparency for images without an alpha channel: before the pixel data, once.
+      if (transparency || data.length > 0) return null;
+      transparency = true;
     } else if (type === 'IDAT') {
       // The pixel data is one uninterrupted run of chunks.
       if (dataEnded) return null;
@@ -184,7 +189,9 @@ export function inspectPng(input: Uint8Array, limits: ImageLimits): ImageInfo | 
       offset += rowBytes + 1;
     }
   }
-  const measurable = header.depth === 8 && !header.interlaced && header.type !== 3;
+  // Ink is counted only where every pixel's colour and opacity is in the pixel data itself:
+  // not for palettes, and not when a tRNS chunk makes one colour transparent.
+  const measurable = header.depth === 8 && !header.interlaced && header.type !== 3 && !transparency;
   return { width, height, ink: measurable ? countInk(raw, width, height, format.channels) : null };
 }
 

@@ -42,6 +42,34 @@ export function makePng(width = 600, height = 180, opts: { ink?: boolean } = {})
 }
 
 /**
+ * A real, decodable 8-bit RGB PNG without an alpha channel: white, with a dark stroke of 120 pixels.
+ * `transparent` adds a tRNS chunk that declares one colour fully transparent.
+ */
+export const RGB_INK: [number, number, number] = [22, 32, 46];
+export function makeRgbPng(width = 600, height = 180, transparent?: readonly [number, number, number]): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr.set([8, 2, 0, 0, 0], 8);
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height, 0xff);
+  for (let y = 0; y < height; y++) raw[y * stride] = 0;
+  for (let row = 0; row < 3; row++) for (let x = 0; x < Math.min(width, 40); x++) raw.set(RGB_INK, (Math.floor(height / 2) + row) * stride + 1 + x * 3);
+  const trns = transparent ? [pngChunk('tRNS', Buffer.from(transparent.flatMap((v) => [0, v])))] : [];
+  return Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr), ...trns, pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+/** A 4 × 4 indexed (palette) PNG with valid checksums, with or without the palette it needs. */
+export function makeIndexedPng(palette: boolean): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(4, 0);
+  ihdr.writeUInt32BE(4, 4);
+  ihdr.set([8, 3, 0, 0, 0], 8);
+  const plte = palette ? [pngChunk('PLTE', Buffer.from([31, 78, 121, 255, 255, 255]))] : [];
+  return Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr), ...plte, pngChunk('IDAT', deflateSync(Buffer.alloc(20))), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+/**
  * A real 64 × 24 baseline JPEG (flat colour, 4:2:0), encoded by libvips. Kept
  * inline so fixtures stay synchronous; tests/unit/image.test.ts checks that an
  * independent decoder still reads it.
@@ -61,6 +89,25 @@ export function jpgClaiming(width: number, height: number): Buffer {
   const copy = Buffer.from(JPG);
   copy.writeUInt16BE(height, JPG_FRAME_HEADER + 5);
   copy.writeUInt16BE(width, JPG_FRAME_HEADER + 7);
+  return copy;
+}
+
+/** Where the entropy-coded picture data of a JPEG starts (right after its first scan header). */
+function jpgScanStart(file: Buffer): number {
+  const sos = file.indexOf(Buffer.from([0xff, 0xda]));
+  return sos + 2 + file.readUInt16BE(sos + 2);
+}
+
+/** A JPEG whose picture data stops half way; headers and end marker are intact, so only decoding reveals it. */
+export function jpgCutScan(file: Buffer = JPG): Buffer {
+  const start = jpgScanStart(file);
+  return Buffer.concat([file.subarray(0, start + Math.floor((file.length - 2 - start) / 2)), file.subarray(-2)]);
+}
+
+/** A JPEG whose picture data was overwritten; headers, length and end marker are intact. */
+export function jpgGarbledScan(file: Buffer = JPG): Buffer {
+  const copy = Buffer.from(file);
+  copy.fill(0xaa, jpgScanStart(file) + 8, file.length - 2);
   return copy;
 }
 
@@ -189,6 +236,9 @@ export interface OutboxRow {
   subject: string;
   body: string;
   status: string;
+  attempts: number;
+  quote_id: string | null;
+  recipient_gen: number | null;
 }
 
 export function outbox(db: Db, template?: string): OutboxRow[] {

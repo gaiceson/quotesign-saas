@@ -560,6 +560,10 @@ test.describe('quote flow', () => {
     await page.goto('/dashboard/settings');
     await expect(page.getByLabel('Notification language')).toHaveValue('en');
     await page.getByRole('link', { name: 'KO', exact: true }).click();
+    // Checked while the interface is Korean: the toggle has not touched the stored setting.
+    await page.goto('/dashboard/settings');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ko');
+    await expect(page.getByTestId('language-form').locator('select')).toHaveValue('en');
     await page.getByRole('link', { name: 'EN', exact: true }).click();
     await page.goto('/dashboard/settings');
     await expect(page.getByLabel('Notification language')).toHaveValue('en');
