@@ -14,8 +14,10 @@ import { createSession, destroySession, login, signup } from '@/lib/services/aut
 import { archiveQuote, createQuote, deleteDraft, duplicateQuote, regenerateLink, resendQuoteEmail, sendQuote, updateQuote, type QuoteInput } from '@/lib/services/quotes';
 import { MAX_LOGO_BYTES, renameWorkspace, updateBranding } from '@/lib/services/branding';
 import { startPlanChange } from '@/lib/billing/webhook';
+import { emailDeliveryEnabled } from '@/lib/email/send';
+import { isLocale } from '@/lib/i18n';
 
-type FlashKey = 'saved' | 'created' | 'sent' | 'deleted' | 'archived' | 'regenerated' | 'emailed' | 'duplicated' | 'upgraded';
+type FlashKey = 'saved' | 'created' | 'sent' | 'deleted' | 'archived' | 'regenerated' | 'emailed' | 'duplicated' | 'upgraded' | 'restored' | 'savedNewLink' | 'emailNotConfigured' | 'languageSaved';
 
 function withParam(path: string, key: 'ok' | 'error', value: string): string {
   return `${path}${path.includes('?') ? '&' : '?'}${key}=${encodeURIComponent(value)}`;
@@ -106,12 +108,11 @@ export async function saveQuoteAction(_prev: SaveQuoteState, form: FormData): Pr
   const send = field(form, 'intent') === 'send';
   const res = await attempt(() => {
     const input = quoteInput(form);
-    if (!id) return createQuote(getDb(), ctx.workspace, actor, input, { send });
-    updateQuote(getDb(), ctx.workspace, actor, id, input, { send });
-    return id;
+    if (!id) return { id: createQuote(getDb(), ctx.workspace, actor, input, { send }), linkReplaced: false };
+    return { id, ...updateQuote(getDb(), ctx.workspace, actor, id, input, { send }) };
   });
   if (!res.ok) return { error: res.code };
-  done(quotePage(res.value), send ? 'sent' : id ? 'saved' : 'created');
+  done(quotePage(res.value.id), send ? 'sent' : res.value.linkReplaced ? 'savedNewLink' : id ? 'saved' : 'created');
 }
 
 async function quoteAction(form: FormData, flash: FlashKey, run: (quoteId: string) => void): Promise<never> {
@@ -130,7 +131,7 @@ export async function sendQuoteAction(form: FormData): Promise<void> {
 export async function resendEmailAction(form: FormData): Promise<void> {
   const ctx = await requireAuth();
   const actor = await actorOf(ctx);
-  await quoteAction(form, 'emailed', (id) => resendQuoteEmail(getDb(), ctx.workspace, actor, id));
+  await quoteAction(form, emailDeliveryEnabled() ? 'emailed' : 'emailNotConfigured', (id) => resendQuoteEmail(getDb(), ctx.workspace, actor, id));
 }
 
 export async function regenerateLinkAction(form: FormData): Promise<void> {
@@ -174,6 +175,7 @@ export async function startCheckoutAction(form: FormData): Promise<void> {
   });
   if (!res.ok) fail('/dashboard/billing', res.code);
   if (res.value.kind === 'upgraded') done('/dashboard/billing', 'upgraded');
+  if (res.value.kind === 'reconciled') done('/dashboard/billing', 'restored');
   if (res.value.kind === 'pending') redirect('/dashboard/billing');
   redirect(res.value.url);
 }
@@ -185,6 +187,15 @@ export async function renameWorkspaceAction(form: FormData): Promise<void> {
   const res = await attempt(() => renameWorkspace(getDb(), ctx.workspace.id, field(form, 'name')));
   if (!res.ok) fail('/dashboard/settings', res.code);
   done('/dashboard/settings', 'saved');
+}
+
+/** Language of the notification emails sent to the signed-in user. */
+export async function updateNotificationLanguageAction(form: FormData): Promise<void> {
+  const ctx = await requireAuth();
+  const locale = field(form, 'locale');
+  if (!isLocale(locale)) fail('/dashboard/settings', 'invalid_input');
+  getDb().prepare('UPDATE users SET locale = ? WHERE id = ?').run(locale, ctx.user.id);
+  done('/dashboard/settings', 'languageSaved');
 }
 
 export async function updateBrandingAction(form: FormData): Promise<void> {

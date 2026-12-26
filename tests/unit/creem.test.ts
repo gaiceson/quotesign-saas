@@ -1,5 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { billingConfigured, billingPortalUrl, buildCheckoutPayload, createCheckout, creemApiBase, creemWebhookSecret, planForProduct, productForPlan, signCreemPayload, verifyCreemSignature } from '@/lib/billing/creem';
+import {
+  billingConfigured,
+  billingPortalUrl,
+  buildCheckoutPayload,
+  cancelSubscription,
+  createCheckout,
+  creemApiBase,
+  creemWebhookSecret,
+  fetchSubscription,
+  periodEndOf,
+  planForProduct,
+  productForPlan,
+  signCreemPayload,
+  upgradeSubscription,
+  verifyCreemSignature,
+} from '@/lib/billing/creem';
 import { expectCode } from '../helpers';
 
 const ENV = {
@@ -142,5 +157,69 @@ describe('checkout', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await expectCode(() => createCheckout(INPUT, ENV, impl as unknown as typeof fetch), 'billing_failed');
     spy.mockRestore();
+  });
+});
+
+describe('subscriptions', () => {
+  const END = Date.UTC(2027, 0, 25, 12);
+  const asFetch = (f: unknown) => f as typeof fetch;
+  const quiet = () => vi.spyOn(console, 'error').mockImplementation(() => {});
+
+  it('reads the period end from the subscription, else from its last transaction', () => {
+    expect(periodEndOf({ current_period_end_date: '2027-01-25T12:00:00.000Z' })).toBe(END);
+    expect(periodEndOf({ current_period_end_date: '2027-01-25T12:00:00.000Z', last_transaction: { period_end: 1 } })).toBe(END);
+    expect(periodEndOf({ last_transaction: { period_end: END } })).toBe(END);
+    expect(periodEndOf({ current_period_end_date: 'soon', last_transaction: { period_end: END } })).toBe(END);
+    for (const none of [null, undefined, {}, { current_period_end_date: null }, { last_transaction: 'tran_1' }, { last_transaction: { period_end: '2027-01-25' } }, { last_transaction: { period_end: Infinity } }]) {
+      expect(periodEndOf(none as Record<string, unknown> | null)).toBeNaN();
+    }
+  });
+
+  it('upgrades in place and reports the period Creem states afterwards', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ id: 'sub_1', product: { id: 'prod_biz' }, current_period_end_date: new Date(END).toISOString() }));
+    expect(await upgradeSubscription({ subscriptionId: 'sub/1', plan: 'business' }, ENV, asFetch(fetchMock))).toEqual({ periodEnd: END });
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('https://api.creem.io/v1/subscriptions/sub%2F1/upgrade');
+    const bare = vi.fn(async () => Response.json({ id: 'sub_1', product: 'prod_biz' }));
+    expect((await upgradeSubscription({ subscriptionId: 'sub_1', plan: 'business' }, ENV, asFetch(bare))).periodEnd).toBeNaN();
+  });
+
+  it('looks a subscription up by id', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ id: 'sub_1', status: 'scheduled_cancel', product: { id: 'prod_pro' }, last_transaction: { period_end: END } }));
+    expect(await fetchSubscription('sub 1', ENV, asFetch(fetchMock))).toEqual({ status: 'scheduled_cancel', productId: 'prod_pro', periodEnd: END });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://api.creem.io/v1/subscriptions?subscription_id=sub%201');
+    expect(init.method).toBe('GET');
+    expect((init.headers as Record<string, string>)['x-api-key']).toBe('creem_live_key');
+    expect(await fetchSubscription('sub_1', ENV, asFetch(vi.fn(async () => Response.json({ status: 'active', product: 'prod_biz' }))))).toMatchObject({ status: 'active', productId: 'prod_biz' });
+  });
+
+  it('tells "Creem does not know it" apart from "Creem could not be asked"', async () => {
+    expect(await fetchSubscription('sub_1', ENV, asFetch(vi.fn(async () => new Response('not found', { status: 404 }))))).toBeNull();
+    const spy = quiet();
+    for (const impl of [async () => new Response('down', { status: 503 }), async () => new Response('denied', { status: 401 }), async () => Response.json({ id: 'sub_1' }), async () => new Response('<html>'), async () => Promise.reject(new Error('ECONNRESET'))]) {
+      await expectCode(() => fetchSubscription('sub_1', ENV, asFetch(vi.fn(impl))), 'billing_failed');
+    }
+    spy.mockRestore();
+    const never = vi.fn();
+    await expectCode(() => fetchSubscription('sub_1', { ...ENV, CREEM_API_KEY: undefined }, asFetch(never)), 'billing_not_configured');
+    expect(never).not.toHaveBeenCalled();
+  });
+
+  it('cancels immediately and reports whether Creem confirmed it', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ id: 'sub_1', status: 'canceled' }));
+    expect(await cancelSubscription('sub_1', ENV, asFetch(fetchMock))).toBe(true);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://api.creem.io/v1/subscriptions/sub_1/cancel');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual({ mode: 'immediate' });
+    // Already gone at Creem counts as cancelled; anything else is tried again later.
+    expect(await cancelSubscription('sub_1', ENV, asFetch(vi.fn(async () => new Response('gone', { status: 404 }))))).toBe(true);
+    const spy = quiet();
+    expect(await cancelSubscription('sub_1', ENV, asFetch(vi.fn(async () => new Response('down', { status: 500 }))))).toBe(false);
+    expect(await cancelSubscription('sub_1', ENV, asFetch(vi.fn(async () => Promise.reject(new Error('timeout')))))).toBe(false);
+    spy.mockRestore();
+    const never = vi.fn();
+    expect(await cancelSubscription('sub_1', { ...ENV, CREEM_WEBHOOK_SECRET: undefined }, asFetch(never))).toBe(false);
+    expect(never).not.toHaveBeenCalled();
   });
 });

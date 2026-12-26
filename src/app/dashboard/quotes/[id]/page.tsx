@@ -11,6 +11,7 @@ import { formatDateTime } from '@/lib/i18n';
 import { getI18n } from '@/lib/i18n/server';
 import { formatMoney, formatPercent, formatQuantity } from '@/lib/money';
 import { lineTotal } from '@/lib/quote-math';
+import { clientEmailState } from '@/lib/email/send';
 import { getQuoteDetail, quoteLink, quotePath } from '@/lib/services/quotes';
 
 export default async function QuoteDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<SearchParams> }) {
@@ -30,6 +31,7 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
   const path = quotePath(db, quote);
   const when = (ms: number | null) => (ms === null ? d.common.none : `${formatDateTime(ms)} UTC`);
   const editable = !archived && quote.status !== 'accepted';
+  const email = clientEmailState(db, quote.id);
   const action = (fn: (form: FormData) => Promise<void>, label: string, cls = 'btn btn-ghost btn-sm') => (
     <form action={fn}>
       <input type="hidden" name="id" value={quote.id} />
@@ -145,6 +147,15 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
               <dt>{t.revisionNo}</dt>
               <dd>{quote.revision}</dd>
             </div>
+            {email && (
+              <div>
+                <dt>{t.clientEmail}</dt>
+                <dd data-testid="client-email-state" data-state={email.state}>
+                  {t.emailState[email.state]}
+                  {email.state === 'canceled' && email.reason ? ` (${email.reason})` : ''} · {formatDateTime(email.at)} UTC
+                </dd>
+              </div>
+            )}
           </dl>
         </section>
       </div>
@@ -157,6 +168,14 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
               <p className="small muted" style={{ margin: 0 }}>
                 {formatDateTime(r.created_at)} UTC · {r.author || quote.client_name} · {t.revisionNo} {r.quote_revision}
                 {r.ip ? ` · ${r.ip}` : ''}
+                {r.recipient_gen !== quote.recipient_gen && (
+                  <>
+                    {' '}
+                    <span className="tag" data-testid="previous-recipient">
+                      {t.previousRecipient}
+                    </span>
+                  </>
+                )}
               </p>
               <p className="terms" style={{ margin: '4px 0 0' }}>
                 {r.comment}

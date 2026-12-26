@@ -12,6 +12,7 @@ export type AuditAction =
   | 'quote.accepted'
   | 'quote.revision_requested'
   | 'quote.link_regenerated'
+  | 'quote.recipient_changed'
   | 'quote.duplicated'
   | 'quote.archived'
   | 'quote.deleted'
@@ -27,7 +28,7 @@ export function logAudit(
   ).run(
     entry.workspaceId,
     entry.actor.type,
-    entry.actor.label.slice(0, 200),
+    entry.actor.label.slice(0, 300),
     entry.action,
     entry.entityType,
     entry.entityId,

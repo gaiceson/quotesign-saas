@@ -1,5 +1,23 @@
-/** Ordered, append-only migrations. Index + 1 is stored in PRAGMA user_version. */
-export const MIGRATIONS: string[] = [
+import type Database from 'better-sqlite3';
+
+/** A migration is SQL, or a function for steps SQL cannot express. Each runs once, inside a transaction. */
+export type Migration = string | ((db: Database.Database) => void);
+
+/** Stands in for the client link in a stored email body; replaced when the email is delivered. */
+export const CLIENT_LINK_PLACEHOLDER = '{{client_link}}';
+/** Client magic links (`/q/<id>.<signature>`) as they appear in text. */
+export const CLIENT_LINK_RE = /\/q\/[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g;
+
+function addColumn(db: Database.Database, table: string, column: string, definition: string): void {
+  const exists = (db.pragma(`table_info(${table})`) as { name: string }[]).some((c) => c.name === column);
+  if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+/**
+ * Ordered, append-only migrations. Index + 1 is stored in PRAGMA user_version.
+ * Never edit a released entry: installations that already ran it will not run it again.
+ */
+export const MIGRATIONS: Migration[] = [
   `
   CREATE TABLE app_meta (
     key TEXT PRIMARY KEY,
@@ -21,8 +39,6 @@ export const MIGRATIONS: string[] = [
     quote_seq INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   );
-  -- One subscription pays for exactly one workspace.
-  CREATE UNIQUE INDEX idx_workspaces_subscription ON workspaces(billing_subscription_id) WHERE billing_subscription_id IS NOT NULL;
 
   CREATE TABLE users (
     id TEXT PRIMARY KEY,
@@ -163,11 +179,76 @@ export const MIGRATIONS: string[] = [
     error TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     attempted_at INTEGER,
-    -- Set for emails about a quote: delivery is cancelled once the link or revision they describe is superseded.
-    quote_id TEXT,
-    token_version INTEGER,
-    quote_revision INTEGER,
     created_at INTEGER NOT NULL
   );
   `,
+
+  // 2 ── recipient generations, link-free outbox, subscription ledger
+  (db) => {
+    // Who a quote is addressed to. Bumped when the client changes, so the previous
+    // recipient's comments, views and pending emails never reach the new one.
+    addColumn(db, 'quotes', 'recipient_gen', 'INTEGER NOT NULL DEFAULT 1');
+    addColumn(db, 'quote_revisions', 'recipient_gen', 'INTEGER NOT NULL DEFAULT 1');
+    // Emails about a quote are tied to it and to the recipient they were written for.
+    // Their stored body holds a placeholder instead of the client link.
+    // (addColumn tolerates the pre-release build that created quote_id together with the table.)
+    addColumn(db, 'email_outbox', 'quote_id', 'TEXT');
+    addColumn(db, 'email_outbox', 'recipient_gen', 'INTEGER');
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_outbox_quote ON email_outbox(quote_id, template, id);
+
+      -- A subscription that ended up on several workspaces stays with the first of them.
+      UPDATE workspaces SET billing_subscription_id = NULL, plan = 'free', plan_status = 'none', plan_expires_at = NULL
+       WHERE billing_subscription_id IS NOT NULL
+         AND rowid NOT IN (SELECT MIN(rowid) FROM workspaces WHERE billing_subscription_id IS NOT NULL GROUP BY billing_subscription_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_subscription ON workspaces(billing_subscription_id) WHERE billing_subscription_id IS NOT NULL;
+
+      -- Every subscription ever seen: its owner (fixed once known) and its latest lifecycle state,
+      -- kept even while no workspace is bound to it so events are ordered per subscription.
+      CREATE TABLE billing_subscriptions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK (state IN ('active','canceling','canceled','paused','expired','superseded')),
+        event_at INTEGER NOT NULL,
+        period_end INTEGER,
+        cancel_requested_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_billing_subscriptions_workspace ON billing_subscriptions(workspace_id);
+      INSERT INTO billing_subscriptions (id, workspace_id, state, event_at, period_end, created_at)
+        SELECT billing_subscription_id, id,
+               CASE WHEN plan_status IN ('active','canceling','canceled','paused','expired') THEN plan_status ELSE 'active' END,
+               billing_event_at, NULL, billing_event_at
+          FROM workspaces WHERE billing_subscription_id IS NOT NULL;
+
+      -- Paid plans used to have no end date unless they were cancelled. Give running subscriptions
+      -- one month plus a week from their last billing event; the next renewal moves it forward.
+      UPDATE workspaces SET plan_expires_at = billing_event_at + 38 * 86400000
+       WHERE plan <> 'free' AND plan_expires_at IS NULL AND billing_subscription_id IS NOT NULL AND plan_status IN ('active','canceling');
+    `);
+  },
+  // 3 ── remove client links that earlier versions stored in the outbox
+  (db) => {
+    const rows = db.prepare(`SELECT id, body, status FROM email_outbox WHERE body LIKE '%/q/%'`).all() as { id: number; body: string; status: string }[];
+    const known = db.prepare('SELECT recipient_gen FROM quotes WHERE id = ?');
+    const finish = db.prepare('UPDATE email_outbox SET body = ? WHERE id = ?');
+    const relink = db.prepare('UPDATE email_outbox SET body = ?, quote_id = ?, recipient_gen = ? WHERE id = ?');
+    const cancel = db.prepare(`UPDATE email_outbox SET body = ?, status = 'canceled', error = 'quote deleted' WHERE id = ?`);
+    for (const row of rows) {
+      const links = row.body.match(CLIENT_LINK_RE);
+      if (!links) continue;
+      const scrubbed = row.body.replace(CLIENT_LINK_RE, '/q/[link removed]');
+      if (row.status !== 'queued' && row.status !== 'failed') {
+        finish.run(scrubbed, row.id);
+        continue;
+      }
+      // Still waiting to go out: tie it to its quote, so it is delivered with the link that is
+      // valid then (or not at all), exactly like an email queued by this version.
+      const quoteId = links[0].slice('/q/'.length, '/q/'.length + 22);
+      const quote = known.get(quoteId) as { recipient_gen: number } | undefined;
+      const body = row.body.replace(new RegExp(`https?://[^\\s/]+${CLIENT_LINK_RE.source}`, 'g'), CLIENT_LINK_PLACEHOLDER);
+      if (quote && body.search(CLIENT_LINK_RE) === -1) relink.run(body, quoteId, quote.recipient_gen, row.id);
+      else cancel.run(scrubbed, row.id);
+    }
+  },
 ];

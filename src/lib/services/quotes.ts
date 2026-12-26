@@ -10,7 +10,8 @@ import { computeTotals, defaultSelection, lineTotal, MAX_ITEMS, MAX_LINE_TOTAL, 
 import { hit } from '../rate-limit';
 import { getSecret, parseQuoteToken, signQuoteToken, verifyQuoteToken } from '../tokens';
 import { normalizeEmail, optionalText, requireText, toLocale } from '../validate';
-import { queueEmail } from '../email/send';
+import { CLIENT_LINK, queueEmail, refreshPendingEmail } from '../email/send';
+import type { EmailVars } from '../email/templates';
 import type { Actor, DisplayStatus, Locale, QuoteItemRow, QuoteRow, RevisionRow, SignatureRow, WorkspaceRow } from '../types';
 
 // ── Links ────────────────────────────────────────────────────────────
@@ -213,16 +214,30 @@ export interface QuoteListRow extends QuoteRow {
  * (statistics and CSV export must be complete).
  */
 export function listQuotes(db: Db, workspaceId: string, filter: QuoteFilter = 'all', today: string = todayIso(), limit?: number): QuoteListRow[] {
+  return listQuotesPage(db, workspaceId, filter, today, { limit }).rows;
+}
+
+/**
+ * One page of `listQuotes` plus the number of quotes matching the filter, so
+ * every quote stays reachable from the dashboard however many there are.
+ * Totals are computed only for the rows on the page.
+ */
+export function listQuotesPage(
+  db: Db,
+  workspaceId: string,
+  filter: QuoteFilter = 'all',
+  today: string = todayIso(),
+  page: { limit?: number; offset?: number } = {},
+): { rows: QuoteListRow[]; total: number } {
   const archived = filter === 'archived';
   const quotes = db
     .prepare(`SELECT * FROM quotes WHERE workspace_id = ? AND archived_at IS ${archived ? 'NOT NULL' : 'NULL'} ORDER BY created_at DESC, number DESC`)
     .all(workspaceId) as QuoteRow[];
-  const matching = quotes
-    .map((q) => ({ q, display: displayStatus(q, today) }))
-    .filter(({ display }) => archived || filter === 'all' || display === filter)
-    .slice(0, limit);
+  const matching = quotes.map((q) => ({ q, display: displayStatus(q, today) })).filter(({ display }) => archived || filter === 'all' || display === filter);
+  const offset = Math.max(0, page.offset ?? 0);
+  const slice = matching.slice(offset, page.limit === undefined ? undefined : offset + page.limit);
   const items = db.prepare('SELECT * FROM quote_items WHERE quote_id = ? ORDER BY sort');
-  return matching.map(({ q, display }): QuoteListRow => ({ ...q, display, total: quoteTotals(q, items.all(q.id) as QuoteItemRow[]).total }));
+  return { rows: slice.map(({ q, display }): QuoteListRow => ({ ...q, display, total: quoteTotals(q, items.all(q.id) as QuoteItemRow[]).total })), total: matching.length };
 }
 
 export interface QuoteStats {
@@ -290,23 +305,46 @@ function insertItems(db: Db, quoteId: string, workspaceId: string, items: readon
   items.forEach((it, i) => stmt.run(newId(), quoteId, workspaceId, it.kind, it.name, it.description, it.quantity_milli, it.unit_price, it.selected, i));
 }
 
+/** Content of the "your quote is ready" email. The link is filled in at delivery, never stored. */
+function invitationVars(db: Db, workspaceName: string, quote: QuoteRow): EmailVars['quote_sent'] {
+  return {
+    workspaceName,
+    clientName: quote.client_name,
+    number: quote.number,
+    title: quote.title,
+    total: formatMoney(quoteTotals(quote, loadItems(db, quote.id)).total, quote.currency),
+    validUntil: quote.valid_until,
+    link: CLIENT_LINK,
+  };
+}
+
 function emailQuote(db: Db, workspace: WorkspaceRow, quote: QuoteRow): void {
   queueEmail(db, {
     workspaceId: workspace.id,
     to: quote.client_email,
     template: 'quote_sent',
     locale: quote.locale,
-    vars: {
-      workspaceName: workspace.name,
-      clientName: quote.client_name,
-      number: quote.number,
-      title: quote.title,
-      total: formatMoney(quoteTotals(quote, loadItems(db, quote.id)).total, quote.currency),
-      validUntil: quote.valid_until,
-      link: quoteLink(db, quote),
-    },
-    quote: { id: quote.id, tokenVersion: quote.token_version, revision: quote.revision },
+    vars: invitationVars(db, workspace.name, quote),
+    quote: { id: quote.id, recipientGen: quote.recipient_gen },
   });
+}
+
+/**
+ * Brings invitations that are still waiting to be delivered up to date with
+ * their quotes (after an edit that was saved without sending, or a workspace
+ * rename), so a delayed email describes what the link will actually show.
+ */
+export function refreshPendingInvitations(db: Db, workspaceId: string, quoteId?: string): void {
+  const workspace = db.prepare('SELECT name FROM workspaces WHERE id = ?').get(workspaceId) as { name: string } | undefined;
+  if (!workspace) return;
+  const quotes = db
+    .prepare(
+      `SELECT q.* FROM quotes q
+       WHERE q.workspace_id = ? AND (? IS NULL OR q.id = ?) AND q.status IN ('sent','viewed') AND q.archived_at IS NULL
+         AND EXISTS (SELECT 1 FROM email_outbox e WHERE e.quote_id = q.id AND e.template = 'quote_sent' AND e.status IN ('queued','failed'))`,
+    )
+    .all(workspaceId, quoteId ?? null, quoteId ?? null) as QuoteRow[];
+  for (const quote of quotes) refreshPendingEmail(db, quote.id, 'quote_sent', quote.locale, invitationVars(db, workspace.name, quote));
 }
 
 /** Marks a quote as sent (issuing its magic link) and emails the client when an address is on file. */
@@ -368,14 +406,17 @@ export function createQuote(db: Db, workspace: WorkspaceRow, actor: Actor, input
 /**
  * Replaces a quote's content. Every edit bumps `revision`, so a client who
  * still has the previous version open cannot sign content they did not see.
- * Changing who an already-sent quote is addressed to also replaces its magic
- * link, so the previous recipient can neither read nor sign the new client's
- * quote. Accepted quotes are immutable.
+ * Changing who an already-sent quote is addressed to starts over for the new
+ * client: the magic link is replaced, view tracking is reset and a pending
+ * revision request is closed, so the previous recipient can neither read nor
+ * sign the quote and nothing they wrote or did is shown to — or counted for —
+ * the new one. (The seller keeps the full history.) Accepted quotes are immutable.
+ * Returns whether the client link was replaced.
  */
-export function updateQuote(db: Db, workspace: WorkspaceRow, actor: Actor, quoteId: string, input: QuoteInput, opts: { send?: boolean; now?: number } = {}): void {
+export function updateQuote(db: Db, workspace: WorkspaceRow, actor: Actor, quoteId: string, input: QuoteInput, opts: { send?: boolean; now?: number } = {}): { linkReplaced: boolean } {
   const now = opts.now ?? Date.now();
   const n = normalizeQuoteInput(input, { addonsAllowed: limitsFor(workspace, now).addons, today: todayIso(now) });
-  db.transaction(() => {
+  return db.transaction(() => {
     const quote = mustGet(db, workspace.id, quoteId);
     if (quote.status === 'accepted' || quote.archived_at !== null) throw new AppError('invalid_state');
     db.prepare(
@@ -387,11 +428,27 @@ export function updateQuote(db: Db, workspace: WorkspaceRow, actor: Actor, quote
     insertItems(db, quote.id, workspace.id, n.items);
     logAudit(db, { workspaceId: workspace.id, actor, action: 'quote.updated', entityType: 'quote', entityId: quote.id, detail: `${quote.number} · revision ${quote.revision + 1}`, now });
     const recipientChanged = n.client_name !== quote.client_name || n.client_company !== quote.client_company || n.client_email !== quote.client_email;
-    if (recipientChanged && quote.status !== 'draft') {
-      db.prepare('UPDATE quotes SET token_version = token_version + 1 WHERE id = ? AND workspace_id = ?').run(quote.id, workspace.id);
-      logAudit(db, { workspaceId: workspace.id, actor, action: 'quote.link_regenerated', entityType: 'quote', entityId: quote.id, detail: `${quote.number} · client changed`, now });
+    const linkReplaced = recipientChanged && quote.status !== 'draft';
+    if (linkReplaced) {
+      db.prepare(
+        `UPDATE quotes SET token_version = token_version + 1, recipient_gen = recipient_gen + 1, view_count = 0, first_viewed_at = NULL, last_viewed_at = NULL,
+                status = CASE WHEN status IN ('viewed','revision_requested') THEN 'sent' ELSE status END
+         WHERE id = ? AND workspace_id = ?`,
+      ).run(quote.id, workspace.id);
+      const who = (name: string, company: string, email: string) => [name, company, email].filter(Boolean).join(' / ');
+      logAudit(db, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'quote.recipient_changed',
+        entityType: 'quote',
+        entityId: quote.id,
+        detail: `${quote.number} · ${who(quote.client_name, quote.client_company, quote.client_email)} → ${who(n.client_name, n.client_company, n.client_email)} · new link issued, tracking reset`,
+        now,
+      });
     }
     if (opts.send) dispatch(db, workspace, actor, quote.id, now);
+    else if (!linkReplaced) refreshPendingInvitations(db, workspace.id, quote.id);
+    return { linkReplaced };
   }).immediate();
 }
 

@@ -291,6 +291,12 @@ test.describe('quote flow', () => {
       maxRedirects: 0,
     });
     expect(forged.status()).toBe(403);
+    // Neither can a script that does not say where it comes from.
+    const scripted = await portal.request.post(link.replace('/q/', '/api/q/') + '/sign', {
+      form: { revision: '1', signerName: 'Mallory', signatureKind: 'typed', typedSignature: 'Mallory', consent: 'on' },
+      maxRedirects: 0,
+    });
+    expect(scripted.status()).toBe(403);
 
     await portal.getByTestId('accept-button').click();
 
@@ -318,6 +324,7 @@ test.describe('quote flow', () => {
     await expect(portal.getByTestId('accept-button')).toHaveCount(0);
     await expect(portal.getByTestId('revision-box')).toHaveCount(0);
     const again = await portal.request.post(link.replace('/q/', '/api/q/') + '/sign', {
+      headers: { 'Sec-Fetch-Site': 'same-origin' },
       form: { revision: '1', signerName: 'Mallory', signatureKind: 'typed', typedSignature: 'Mallory', consent: 'on' },
       maxRedirects: 0,
     });
@@ -483,6 +490,7 @@ test.describe('quote flow', () => {
 
     // A form from the previous revision is refused…
     const stale = await portal.request.post(link.replace('/q/', '/api/q/') + '/sign', {
+      headers: { 'Sec-Fetch-Site': 'same-origin' },
       form: { revision: '1', signerName: 'Jordan Lee', signatureKind: 'typed', typedSignature: 'Jordan Lee', consent: 'on' },
       maxRedirects: 0,
     });
@@ -527,11 +535,38 @@ test.describe('quote flow', () => {
     await expect((await asClient(browser, link)).getByTestId('portal-invalid')).toBeVisible();
     await expect((await asClient(browser, fresh)).getByTestId('accept-button')).toBeVisible();
 
+    // Re-addressing a sent quote to someone else also replaces the link: the first client can no longer open it.
+    const detailUrl = page.url().split('?')[0]!;
+    await page.getByRole('link', { name: 'Edit quote' }).click();
+    await page.getByLabel('Client contact name').fill('Blake Roe');
+    await page.getByLabel('Client email (optional)').fill('blake@other.example');
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await expect(page.getByTestId('flash-ok')).toContainText('a new link was issued');
+    await page.goto(detailUrl);
+    const readdressed = await page.getByTestId('magic-link').inputValue();
+    expect(readdressed).not.toBe(fresh);
+    await expect(page.getByTestId('quote-status')).toHaveText('Sent');
+    await expect((await asClient(browser, fresh)).getByTestId('portal-invalid')).toBeVisible();
+    await expect((await asClient(browser, readdressed)).getByTestId('accept-button')).toBeVisible();
+    await page.goto(detailUrl);
+
     // Archiving disables it entirely.
     await page.getByRole('button', { name: 'Archive' }).click();
     await expect(page.getByTestId('flash-ok')).toContainText('Quote archived');
     await expect(page.getByTestId('link-disabled')).toBeVisible();
-    await expect((await asClient(browser, fresh)).getByTestId('portal-invalid')).toBeVisible();
+    await expect((await asClient(browser, readdressed)).getByTestId('portal-invalid')).toBeVisible();
+
+    // The language of notification emails is an account setting, changed by a form and not by the EN/KO toggle.
+    await page.goto('/dashboard/settings');
+    await expect(page.getByLabel('Notification language')).toHaveValue('en');
+    await page.getByRole('link', { name: 'KO', exact: true }).click();
+    await page.getByRole('link', { name: 'EN', exact: true }).click();
+    await page.goto('/dashboard/settings');
+    await expect(page.getByLabel('Notification language')).toHaveValue('en');
+    await page.getByLabel('Notification language').selectOption('ko');
+    await page.getByTestId('language-form').getByRole('button').click();
+    await expect(page.getByTestId('flash-ok')).toContainText('Notification language saved.');
+    await expect(page.getByLabel('Notification language')).toHaveValue('ko');
   });
 });
 

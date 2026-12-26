@@ -12,11 +12,15 @@ import { displayStatus, todayIso } from '@/lib/dates';
 import { getDb } from '@/lib/db';
 import { getPortalI18n } from '@/lib/i18n/server';
 import { getBranding } from '@/lib/services/branding';
-import { recordView } from '@/lib/services/portal';
+import { lastRevisionRequest, recordView } from '@/lib/services/portal';
 import { resolveQuote } from '@/lib/services/quotes';
-import type { RevisionRow } from '@/lib/types';
 
-export const metadata: Metadata = { title: 'Quote', robots: { index: false, follow: false }, referrer: 'no-referrer' };
+export async function generateMetadata({ params }: { params: Promise<{ token: string }> }): Promise<Metadata> {
+  const portal = resolveQuote(getDb(), (await params).token);
+  const { d } = await getPortalI18n(portal?.quote.locale ?? 'en');
+  // "same-origin": the link never reaches another site, and the signing form still states its Origin.
+  return { title: d.meta.quote, robots: { index: false, follow: false }, referrer: 'same-origin' };
+}
 
 /** Login-free client portal. The token in the URL is the only credential. */
 export default async function QuotePortalPage({ params, searchParams }: { params: Promise<{ token: string }>; searchParams: Promise<SearchParams> }) {
@@ -38,8 +42,7 @@ export default async function QuotePortalPage({ params, searchParams }: { params
   const mode: PortalMode = isOwner ? 'preview' : status === 'sent' || status === 'viewed' ? 'open' : status === 'expired' ? 'expired' : 'locked';
   const branding = getBranding(workspace);
   const accent = branding.color ? ({ '--portal-accent': branding.color } as CSSProperties) : undefined;
-  const lastRequest =
-    status === 'revision_requested' ? (db.prepare('SELECT * FROM quote_revisions WHERE quote_id = ? ORDER BY id DESC LIMIT 1').get(quote.id) as RevisionRow | undefined) : undefined;
+  const lastRequest = status === 'revision_requested' ? lastRevisionRequest(db, quote) : null;
 
   return (
     <div className="portal" style={accent} lang={locale}>

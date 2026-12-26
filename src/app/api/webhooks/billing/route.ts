@@ -2,7 +2,7 @@ import { getDb } from '@/lib/db';
 import { billingProvider } from '@/lib/env';
 import { readBodyCapped } from '@/lib/http';
 import { creemWebhookSecret, verifyCreemSignature } from '@/lib/billing/creem';
-import { isCreemEvent, processBillingEvent } from '@/lib/billing/webhook';
+import { cancelSupersededSubscriptions, isCreemEvent, processBillingEvent } from '@/lib/billing/webhook';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,7 +30,11 @@ export async function POST(req: Request) {
   }
   if (!isCreemEvent(event)) return Response.json({ error: 'invalid_event' }, { status: 400 });
 
-  const outcome = processBillingEvent(getDb(), event);
+  const db = getDb();
+  const outcome = processBillingEvent(db, event);
   if (outcome.startsWith('ignored')) console.warn(`[quotesign:billing] ${event.eventType} ${event.id}: ${outcome}`);
+  // A second checkout may just have replaced a subscription that is still charging: cancel that one now.
+  // This never fails the webhook; whatever cannot be cancelled here is retried by the daily job.
+  if (outcome === 'plan_granted') await cancelSupersededSubscriptions(db).catch((e) => console.error('[quotesign:billing] cancelling replaced subscriptions failed:', e));
   return Response.json({ received: true, outcome });
 }

@@ -31,9 +31,11 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       { source: '/:path*', headers: securityHeaders },
-      // Magic links are bearer capabilities: never leak them via Referer or caches.
-      { source: '/q/:path*', headers: [...privateHeaders, { key: 'Referrer-Policy', value: 'no-referrer' }] },
-      { source: '/api/q/:path*', headers: [...privateHeaders, { key: 'Referrer-Policy', value: 'no-referrer' }] },
+      // Magic links are bearer capabilities: never leak them to other sites via Referer, or to caches.
+      // "same-origin" (rather than "no-referrer") keeps the Origin header on the signing form's own POST,
+      // which is how browsers without Fetch Metadata prove that the request comes from this page.
+      { source: '/q/:path*', headers: [...privateHeaders, { key: 'Referrer-Policy', value: 'same-origin' }] },
+      { source: '/api/q/:path*', headers: [...privateHeaders, { key: 'Referrer-Policy', value: 'same-origin' }] },
       { source: '/dashboard/:path*', headers: privateHeaders },
     ];
   },

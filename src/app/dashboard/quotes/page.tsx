@@ -6,7 +6,9 @@ import { getDb } from '@/lib/db';
 import { getI18n } from '@/lib/i18n/server';
 import { formatMoney } from '@/lib/money';
 import { limitsFor } from '@/lib/plans';
-import { countActiveQuotes, listQuotes, QUOTE_FILTERS, type QuoteFilter } from '@/lib/services/quotes';
+import { countActiveQuotes, listQuotesPage, QUOTE_FILTERS, type QuoteFilter } from '@/lib/services/quotes';
+
+const PAGE_SIZE = 50;
 
 export default async function QuotesPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const { workspace } = await requireAuth();
@@ -15,8 +17,13 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
   const params = await searchParams;
   const filter: QuoteFilter = QUOTE_FILTERS.find((f) => f === params.status) ?? 'all';
   const db = getDb();
-  const LIST_LIMIT = 500;
-  const rows = listQuotes(db, workspace.id, filter, undefined, LIST_LIMIT);
+  const requested = Math.max(1, Math.floor(Number(params.page)) || 1);
+  let { rows, total } = listQuotesPage(db, workspace.id, filter, undefined, { limit: PAGE_SIZE, offset: (requested - 1) * PAGE_SIZE });
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const page = Math.min(requested, pages);
+  // A page number past the end (e.g. after archiving the last quote on it) shows the last page instead of nothing.
+  if (page !== requested) ({ rows, total } = listQuotesPage(db, workspace.id, filter, undefined, { limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE }));
+  const pageHref = (n: number) => `/dashboard/quotes?${new URLSearchParams({ ...(filter === 'all' ? {} : { status: filter }), ...(n > 1 ? { page: String(n) } : {}) })}`;
   const limits = limitsFor(workspace);
   const label = (f: QuoteFilter) => (f === 'all' ? t.filterAll : f === 'archived' ? t.filterArchived : d.status[f]);
 
@@ -98,7 +105,15 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
                 ))}
               </tbody>
             </table>
-            {rows.length === LIST_LIMIT && <p className="small muted">{t.capped}</p>}
+            {pages > 1 && (
+              <nav className="row between" style={{ marginTop: 14 }} aria-label={t.title} data-testid="quote-pages">
+                {page > 1 ? <Link href={pageHref(page - 1)}>{t.newer}</Link> : <span />}
+                <span className="small muted">
+                  {page} / {pages} · {total}
+                </span>
+                {page < pages ? <Link href={pageHref(page + 1)}>{t.older}</Link> : <span />}
+              </nav>
+            )}
           </div>
         )}
       </section>

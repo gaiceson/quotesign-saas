@@ -52,6 +52,8 @@ export interface QuoteRow {
   status: QuoteStatus;
   revision: number;
   token_version: number;
+  /** Bumped whenever the quote is re-addressed to another client. */
+  recipient_gen: number;
   view_count: number;
   first_viewed_at: number | null;
   last_viewed_at: number | null;
@@ -83,6 +85,8 @@ export interface RevisionRow {
   author: string;
   comment: string;
   quote_revision: number;
+  /** The recipient generation of the quote when the request was made. */
+  recipient_gen: number;
   ip: string | null;
   created_at: number;
 }

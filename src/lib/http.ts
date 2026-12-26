@@ -33,24 +33,18 @@ export async function parseFormData(body: Uint8Array, contentType: string | null
 }
 
 /**
- * True for a state-changing request that a browser sent from another site.
- * `Sec-Fetch-Site` is authoritative where present. Older browsers are checked
- * by `Origin`; the client pages use `Referrer-Policy: no-referrer`, which makes
- * browsers send `Origin: null` for same-origin form posts, so "null" proves nothing
- * either way. Non-browser clients send neither header and are allowed through:
- * they cannot ride on anybody's browser.
+ * True unless a state-changing request provably comes from one of QuoteSign's
+ * own pages. Browsers that send `Sec-Fetch-Site` must say `same-origin`
+ * (sibling subdomains host other apps and do not count). Older browsers must
+ * send an `Origin` equal to the app's own origin, scheme and port included;
+ * the client pages use `Referrer-Policy: same-origin` so that they do. A
+ * request that states neither is refused: nothing but a script sends one, and a
+ * script has no business signing.
  */
 export function isCrossSiteRequest(req: Request, appOrigin: string): boolean {
   const site = req.headers.get('sec-fetch-site');
-  if (site) return site !== 'same-origin' && site !== 'none';
-  const origin = req.headers.get('origin');
-  if (!origin || origin === 'null') return false;
-  if (origin === appOrigin) return false;
-  try {
-    return new URL(origin).host !== (req.headers.get('x-forwarded-host') ?? req.headers.get('host'));
-  } catch {
-    return true;
-  }
+  if (site) return site !== 'same-origin';
+  return req.headers.get('origin') !== appOrigin;
 }
 
 /** 303 See Other with a same-origin relative Location (immune to Host/APP_URL mismatches). */

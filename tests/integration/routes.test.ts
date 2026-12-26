@@ -5,8 +5,10 @@ import { setDbForTests, type Db } from '@/lib/db';
 import { isCrossSiteRequest } from '@/lib/http';
 import { LIMITS } from '@/lib/rate-limit';
 import { updateQuote } from '@/lib/services/quotes';
+import { createSession } from '@/lib/services/auth';
 import { getSecret, signQuoteToken } from '@/lib/tokens';
-import { count, detailOf, makeScenario, quoteInput, SIGNATURE, testDb, type Scenario } from '../helpers';
+import { GET as switchLanguage } from '@/app/api/lang/route';
+import { count, detailOf, makeScenario, NOW, quoteInput, SIGNATURE, testDb, type Scenario } from '../helpers';
 
 const APP = 'https://quotesign.aiautodeck.com';
 const HOST = 'quotesign.aiautodeck.com';
@@ -14,12 +16,15 @@ const HOST = 'quotesign.aiautodeck.com';
 let db: Db;
 let s: Scenario;
 beforeEach(async () => {
+  // The routes read the real clock; the fixture quote is valid until 2027-04-09.
+  vi.useFakeTimers({ now: NOW + 3_600_000, toFake: ['Date'] });
   db = testDb();
   setDbForTests(db);
   vi.stubEnv('APP_URL', APP);
   s = await makeScenario(db);
 });
 afterEach(() => {
+  vi.useRealTimers();
   setDbForTests(undefined);
   vi.unstubAllEnvs();
 });
@@ -45,7 +50,8 @@ describe('isCrossSiteRequest', () => {
 
   it.each([
     [{ 'sec-fetch-site': 'same-origin' }, false],
-    [{ 'sec-fetch-site': 'none' }, false],
+    // A user-initiated navigation is not a form posted by one of our pages.
+    [{ 'sec-fetch-site': 'none' }, true],
     [{ 'sec-fetch-site': 'cross-site' }, true],
     // Other apps live on sibling subdomains; they are not QuoteSign.
     [{ 'sec-fetch-site': 'same-site' }, true],
@@ -57,16 +63,20 @@ describe('isCrossSiteRequest', () => {
     [{ origin: 'https://evil.example' }, true],
     [{ origin: 'https://doccollect.aiautodeck.com' }, true],
     [{ origin: 'not a url' }, true],
-    // no-referrer pages post with "Origin: null"; scripts and curl send nothing at all.
-    [{ origin: 'null' }, false],
-    [{}, false],
+    [{ origin: 'http://quotesign.aiautodeck.com' }, true],
+    [{ origin: `${APP}:8443` }, true],
+    [{ origin: `${APP}/` }, true],
+    // Sandboxed and no-referrer pages post with "Origin: null"; scripts and curl send nothing at all.
+    [{ origin: 'null' }, true],
+    [{}, true],
   ])('%j → %s', (headers, expected) => {
     expect(isCrossSiteRequest(req(headers as Record<string, string>), APP)).toBe(expected);
   });
 
-  it('accepts the origin the request was actually served on when APP_URL differs', () => {
-    expect(isCrossSiteRequest(req({ origin: 'http://localhost:3902', host: 'localhost:3902' }), APP)).toBe(false);
-    expect(isCrossSiteRequest(req({ origin: 'https://public.example', 'x-forwarded-host': 'public.example', host: '127.0.0.1:3902' }), APP)).toBe(false);
+  it('does not take the request’s own Host or X-Forwarded-Host as proof of where it came from', () => {
+    expect(isCrossSiteRequest(req({ origin: 'http://localhost:3902', host: 'localhost:3902' }), APP)).toBe(true);
+    expect(isCrossSiteRequest(req({ origin: 'https://public.example', 'x-forwarded-host': 'public.example', host: '127.0.0.1:3902' }), APP)).toBe(true);
+    expect(isCrossSiteRequest(req({ origin: 'http://localhost:3902' }), 'http://localhost:3902')).toBe(false);
   });
 });
 
@@ -82,12 +92,27 @@ describe('POST /api/q/[token]/sign', () => {
     ['another site', { 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' }],
     ['a sibling subdomain', { 'sec-fetch-site': 'same-site', origin: 'https://other.aiautodeck.com' }],
     ['another origin, on a browser without Sec-Fetch-Site', { origin: 'https://evil.example' }],
+    ['a sandboxed page', { origin: 'null' }],
+    ['a script that states no origin', {}],
   ])('refuses a form posted from %s before doing anything else', async (_label, headers) => {
     const res = await post('sign', s.token, signFields(), headers);
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: 'cross_site' });
     expect(status()).toBe('sent');
     expect(keys()).toEqual([]);
+  });
+
+  it('signs from an older browser that only sends Origin', async () => {
+    const res = await post('sign', s.token, signFields(), { origin: APP });
+    expect(res.headers.get('location')).toBe(`/q/${s.token}/certificate?ok=signed`);
+    expect(status()).toBe('accepted');
+  });
+
+  it('refuses to sign once the quote has expired, whatever day the tests run', async () => {
+    vi.setSystemTime(Date.UTC(2027, 3, 10, 0, 0, 1));
+    const res = await post('sign', s.token, signFields());
+    expect(res.headers.get('location')).toContain('error=quote_expired');
+    expect(status()).toBe('sent');
   });
 
   it('answers 404 for a link that does not resolve, without spending the quote’s allowance', async () => {
@@ -160,5 +185,29 @@ describe('POST /api/q/[token]/revision', () => {
   it('limits requests per quote', async () => {
     for (let i = 0; i < LIMITS.revisionQuote[0]; i++) await post('revision', s.token, { revision: '1', comment: '' }, SAME_ORIGIN, `203.0.113.${i}`);
     expect((await post('revision', s.token, { revision: '1', comment: 'Real one' }, SAME_ORIGIN, '203.0.113.99')).headers.get('location')).toContain('error=rate_limited');
+  });
+});
+
+describe('GET /api/lang', () => {
+  const visit = (query: string) => switchLanguage(new Request(`${APP}/api/lang?${query}`, { headers: { cookie: `qs_session=${session}` } }));
+  let session: string;
+  beforeEach(() => {
+    session = createSession(db, s.user.id).token;
+  });
+  const userLocale = () => (db.prepare('SELECT locale FROM users WHERE id = ?').get(s.user.id) as { locale: string }).locale;
+
+  it('sets the language cookie and returns to the page, without touching the account', async () => {
+    const before = userLocale();
+    const res = await visit('l=ko&next=/dashboard/quotes');
+    expect(res.status).toBe(303);
+    expect(res.headers.get('location')).toBe('/dashboard/quotes');
+    expect(res.headers.get('set-cookie')).toMatch(/=ko; Path=\/; Max-Age=31536000; SameSite=Lax; Secure$/);
+    expect(userLocale()).toBe(before);
+  });
+
+  it('ignores unknown languages and off-site return addresses', async () => {
+    const res = await visit('l=fr&next=https://evil.example/');
+    expect(res.headers.get('set-cookie')).toBeNull();
+    expect(res.headers.get('location')).toBe('/');
   });
 });

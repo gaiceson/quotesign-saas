@@ -12,7 +12,12 @@ import { getBranding } from '@/lib/services/branding';
 import { parseSnapshot } from '@/lib/services/portal';
 import { resolveQuote } from '@/lib/services/quotes';
 
-export const metadata: Metadata = { title: 'Signed certificate', robots: { index: false, follow: false }, referrer: 'no-referrer' };
+export async function generateMetadata({ params }: { params: Promise<{ token: string }> }): Promise<Metadata> {
+  const portal = resolveQuote(getDb(), (await params).token);
+  const { d } = await getPortalI18n(portal?.quote.locale ?? 'en');
+  // "same-origin": the link never reaches another site, and the signing form still states its Origin.
+  return { title: d.meta.certificate, robots: { index: false, follow: false }, referrer: 'same-origin' };
+}
 
 /** Print-ready proof of acceptance for whoever holds the client link. */
 export default async function CertificatePage({ params, searchParams }: { params: Promise<{ token: string }>; searchParams: Promise<SearchParams> }) {

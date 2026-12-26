@@ -104,12 +104,28 @@ export async function createCheckout(
   return url;
 }
 
+/** Period end reported by Creem on a subscription (or on its last paid transaction), in ms; NaN when absent. */
+export function periodEndOf(subscription: Record<string, unknown> | null | undefined): number {
+  if (!subscription) return NaN;
+  const direct = Date.parse(String(subscription.current_period_end_date ?? ''));
+  if (Number.isFinite(direct)) return direct;
+  const tx = subscription.last_transaction;
+  const fromTx = tx && typeof tx === 'object' ? (tx as { period_end?: unknown }).period_end : undefined;
+  return typeof fromTx === 'number' && Number.isFinite(fromTx) ? fromTx : NaN;
+}
+
+function productIdOf(product: unknown): string | null {
+  if (typeof product === 'string' && product) return product;
+  const id = product && typeof product === 'object' ? (product as { id?: unknown }).id : undefined;
+  return typeof id === 'string' && id ? id : null;
+}
+
 /**
  * Moves an existing subscription to another product (`POST /v1/subscriptions/{id}/upgrade`).
  * Used for Pro → Business so the customer never ends up with two subscriptions
- * billing in parallel. Returns the product id Creem reports afterwards.
+ * billing in parallel. Returns the period end Creem reports afterwards (NaN when it does not say).
  */
-export async function upgradeSubscription(input: { subscriptionId: string; plan: PaidPlan }, env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<string> {
+export async function upgradeSubscription(input: { subscriptionId: string; plan: PaidPlan }, env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<{ periodEnd: number }> {
   const productId = productForPlan(input.plan, env);
   if (!billingConfigured(env) || !productId) throw new AppError('billing_not_configured');
   try {
@@ -120,13 +136,64 @@ export async function upgradeSubscription(input: { subscriptionId: string; plan:
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`Creem responded ${res.status}`);
-    const product = ((await res.json()) as { product?: unknown }).product;
-    const reported = typeof product === 'string' ? product : (product as { id?: unknown } | null)?.id;
-    if (reported !== productId) throw new Error('Creem did not confirm the new product');
-    return productId;
+    const subscription = (await res.json()) as Record<string, unknown>;
+    if (productIdOf(subscription.product) !== productId) throw new Error('Creem did not confirm the new product');
+    return { periodEnd: periodEndOf(subscription) };
   } catch (e) {
     console.error('[quotesign:billing] subscription upgrade failed:', e);
     throw new AppError('billing_failed');
+  }
+}
+
+export interface RemoteSubscription {
+  status: string;
+  productId: string | null;
+  /** ms, or NaN when Creem does not report one. */
+  periodEnd: number;
+}
+
+/**
+ * Current state of a subscription at Creem (`GET /v1/subscriptions?subscription_id=…`).
+ * Returns null when Creem does not know it. Throws `billing_failed` when Creem
+ * cannot be reached: the caller must not guess.
+ */
+export async function fetchSubscription(subscriptionId: string, env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<RemoteSubscription | null> {
+  if (!billingConfigured(env)) throw new AppError('billing_not_configured');
+  try {
+    const res = await fetchImpl(`${creemApiBase(env)}/v1/subscriptions?subscription_id=${encodeURIComponent(subscriptionId)}`, {
+      method: 'GET',
+      headers: { 'x-api-key': env.CREEM_API_KEY! },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Creem responded ${res.status}`);
+    const subscription = (await res.json()) as Record<string, unknown>;
+    if (typeof subscription.status !== 'string') throw new Error('Creem returned no subscription status');
+    return { status: subscription.status, productId: productIdOf(subscription.product), periodEnd: periodEndOf(subscription) };
+  } catch (e) {
+    console.error('[quotesign:billing] subscription lookup failed:', e);
+    throw new AppError('billing_failed');
+  }
+}
+
+/**
+ * Cancels a subscription at Creem right away (`POST /v1/subscriptions/{id}/cancel`).
+ * Returns whether Creem confirmed it, or no longer knows the subscription. Never throws.
+ */
+export async function cancelSubscription(subscriptionId: string, env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  if (!billingConfigured(env)) return false;
+  try {
+    const res = await fetchImpl(`${creemApiBase(env)}/v1/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`, {
+      method: 'POST',
+      headers: { 'x-api-key': env.CREEM_API_KEY!, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'immediate' }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok && res.status !== 404) throw new Error(`Creem responded ${res.status}`);
+    return true;
+  } catch (e) {
+    console.error(`[quotesign:billing] could not cancel subscription ${subscriptionId}:`, e);
+    return false;
   }
 }
 

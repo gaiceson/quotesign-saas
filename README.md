@@ -14,12 +14,13 @@ Send one link. The client opens it without an account, ticks the optional add-on
 | --- | --- |
 | Quote builder | Line items (name, description, quantity, unit price), tax rate, percent/fixed discount, USD/KRW/EUR, valid-until date, terms. Live total while typing. |
 | Optional add-ons | Client-selectable upsells with an optional seller default (Business plan). |
-| Magic link | `/q/<quoteId>.<HMAC>` — issued on send, no login for the client. Regenerating revokes the old link; archiving disables it. |
+| Magic link | `/q/<quoteId>.<HMAC>` — issued on send, no login for the client. Regenerating revokes the old link, and so does re-addressing a sent quote to another client (which also resets its view tracking); archiving disables it. |
 | Client portal | Add-on toggles with real-time totals, Accept & Sign (canvas or typed), Request Revision with a comment. |
 | Signed certificate | Print / save-as-PDF page rendered from the snapshot stored at signing time, with an integrity check against the recorded hash. |
-| Tracking | Draft → Sent → Viewed → Accepted / Revision Requested / Expired; first-view time and view count. |
+| Tracking | Draft → Sent → Viewed → Accepted / Revision Requested / Expired; first-view time, view count and what happened to the client's email (delivered, pending, failed, cancelled, or email not set up). The list is paged, 50 quotes at a time. |
 | Audit log | Views, signatures, revision requests and edits, with actor and IP. CSV export on Business. |
 | Billing | Creem checkout, in-place upgrades and a signed webhook with idempotent event handling. |
+| Languages | English by default, Korean with the EN/KO toggle (a cookie). The language of notification emails to the account is set separately under Settings. |
 
 ### Plans
 
@@ -72,6 +73,13 @@ All settings are environment variables; see [.env.example](.env.example).
 
 Checkout sessions carry `metadata[workspace_id]` and `metadata[plan_tier]`. The webhook verifies the `creem-signature` header (HMAC-SHA256 of the raw body) before parsing anything, maps the product id to a plan, and records every event in `billing_events` so retries are processed once.
 
+How subscriptions are kept consistent:
+
+- **Paid-through date.** A plan is valid through the period Creem states plus seven days; a payment that states no period counts as one month. Billing never stores a paid plan without an end date, and an event whose period is already over grants nothing. (Only a plan an operator sets by hand in the database, with no date, does not expire.)
+- **Order of events.** Every subscription has its own clock in `billing_subscriptions`. An event older than the newest one seen for that subscription is ignored, also when a cancellation or expiry is delivered before the payment it follows. A cancellation that still has paid time left gives the customer that time even if its payment event never arrives.
+- **One owner.** A subscription belongs to the workspace it was first bound to, for good.
+- **No double billing.** Buying a plan while a subscription is running upgrades that subscription in place. If the plan has lapsed locally without Creem ever saying so, Creem is asked first (`GET /v1/subscriptions`): a subscription that is still running is restored instead of selling a second one, and nothing is sold while Creem cannot be reached. Should two checkouts be paid for one workspace anyway, the newer one wins and the older subscription is cancelled at Creem (`POST /v1/subscriptions/{id}/cancel`), right away and again by the daily job until Creem confirms. Money already charged for the replaced subscription is refunded by hand in Creem; the audit log says when that applies.
+
 ## Deployment (Hostinger VPS + Cloudflare Tunnel)
 
 ```bash
@@ -95,25 +103,28 @@ ingress:
   - service: http_status:404
 ```
 
-Daily maintenance (email retries, pruning of rate-limit counters, expired sessions and outbox rows older than 90 days). cron does not read the app's `.env`, so the entry loads it first (adjust the path):
+Daily maintenance (email retries, cancelling replaced subscriptions, pruning of rate-limit counters, expired sessions and outbox rows older than 90 days). cron does not read the app's `.env`, and that file is not shell syntax, so the entry reads just the one value it needs (adjust the path):
 
 ```cron
-15 3 * * * cd /srv/quotesign && set -a && . ./.env && set +a && curl -fsS -X POST -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3902/api/cron/daily
+15 3 * * * curl -fsS -X POST -H "Authorization: Bearer $(grep -m1 '^CRON_SECRET=' /srv/quotesign/.env | cut -d= -f2-)" http://127.0.0.1:3902/api/cron/daily
 ```
 
 Values still set to their `.env.example` placeholder (`replace-with-…`) are treated as not set: the app logs a warning at startup, signs links with an auto-generated secret, and keeps billing and the cron endpoint disabled until real values are provided.
 
 Back up `.data/` (database and logos).
 
+Schema changes are applied automatically at startup. Migrations (`src/lib/db/schema.ts`) are append-only: a released migration is never edited, each new step is added at the end, and `tests/integration/migrations.test.ts` upgrades a database created by the first release.
+
 ## Security notes
 
 - Passwords are hashed with scrypt. Session tokens are random; only their SHA-256 is stored. The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS.
 - Every dashboard query is scoped by workspace id; cross-tenant access returns 404.
 - Rate limits live in the `rate_limits` table, so they hold across restarts. The client IP is taken from `CF-Connecting-IP` first, then `X-Forwarded-For`. Login, signup, signing and revision requests are limited per IP; signing and revision requests are also limited per quote (charged only for a link that resolves), and emails to a client are limited per quote.
-- Signing and revision requests posted from another site are refused (`Sec-Fetch-Site`, with an `Origin` fallback).
-- Magic links are HMAC-signed and verified in constant time, and the `quotes` table stores no token. The link does appear in the email sent to the client: its copy in `email_outbox` has the link removed once the email is delivered or cancelled, and rows are deleted after 90 days. With `EMAIL_DRIVER=log` nothing is delivered, so those rows keep the link until they are pruned. Changing the client's name, company or email on a sent quote issues a new link and revokes the old one. Client pages are `noindex`, `no-referrer` and `no-store`.
-- Signature images and logos are validated structurally, not by their first bytes: PNG chunk checksums, header fields and the inflated pixel data must be consistent (JPEG: segment chain through the frame header to the end marker), with size and dimension caps. An untouched signature canvas is rejected.
-- A paid plan is valid through the period Creem last confirmed plus seven days, so a lost cancellation webhook cannot leave a workspace on a paid plan forever. A subscription is bound to one workspace.
+- Signing and revision requests are accepted only from QuoteSign's own pages: `Sec-Fetch-Site` must be `same-origin`, or, for browsers that do not send it, `Origin` must equal the origin of `APP_URL`. Other sites, sibling subdomains, sandboxed pages (`Origin: null`) and requests that state no origin at all are refused, so **`APP_URL` must be the address users actually open**.
+- Magic links are HMAC-signed and verified in constant time, and the `quotes` table stores no token. The link is not stored in `email_outbox` either, whatever the email driver: the stored body holds a placeholder, and the link valid at that moment is filled in when the email is delivered. An email that is still waiting is re-checked at delivery and dropped if the quote was archived, deleted, signed, expired, re-addressed or already covered by a newer email; it is updated, not dropped, when only the quote's content or the workspace name changed. Outbox rows are deleted after 90 days. Changing the client's name, company or email on a sent quote issues a new link, revokes the old one and starts view tracking over; revision comments of the earlier recipient stay visible to the workspace only. Client pages are `noindex`, `no-store` and use `Referrer-Policy: same-origin`.
+- Signature images and logos are validated structurally, not by their first bytes: PNG chunk checksums, header fields and the inflated pixel data must be consistent (JPEG: quantisation and Huffman tables, exactly one supported frame header, at least one scan with data, and the end marker as the last bytes; indexed PNGs need a valid palette), with size and dimension caps and nothing allowed after the end of the image. The test suite cross-checks the validator against a real decoder. A signature must contain visible ink: an untouched canvas, white or transparent strokes and a stray dot are rejected.
+- A paid plan always has an end date (the period Creem last confirmed plus seven days), so a lost cancellation webhook cannot leave a workspace on a paid plan forever. A subscription is bound to one workspace. See *Creem* above.
+- The EN/KO toggle is a `GET` and only sets a cookie; it never changes account data.
 - Money is stored as integer minor units; quantities in thousandths; rates in basis points. Totals are computed by the same pure module on server and client, and the server never trusts client totals.
 - A quote can be accepted once. Editing a quote — or renaming the workspace that issued it — bumps its revision, and a signing or revision form from an older revision is rejected.
 - The signed certificate stays available to the seller from the dashboard after the quote is archived (archiving disables the client link).

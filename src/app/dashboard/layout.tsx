@@ -8,7 +8,9 @@ import { requireAuth } from '@/lib/auth/current';
 import { getI18n } from '@/lib/i18n/server';
 import { effectivePlan } from '@/lib/plans';
 
-export const metadata: Metadata = { title: 'Dashboard', robots: { index: false, follow: false } };
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: (await getI18n()).d.meta.dashboard, robots: { index: false, follow: false } };
+}
 
 export default async function DashboardLayout({ children }: { children: ReactNode }) {
   const { user, workspace } = await requireAuth();

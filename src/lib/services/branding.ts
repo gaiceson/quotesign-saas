@@ -7,6 +7,7 @@ import { requireText } from '../validate';
 import { inspectJpeg, inspectPng } from '../files/image';
 import { detectFileType } from '../files/magic';
 import { deleteFile, readFile, saveFile, storageKey } from '../files/storage';
+import { refreshPendingInvitations } from './quotes';
 import type { Actor, WorkspaceRow } from '../types';
 
 export const MAX_LOGO_BYTES = 1024 * 1024;
@@ -26,6 +27,8 @@ export function renameWorkspace(db: Db, workspaceId: string, nameRaw: unknown, n
     if (!current || current.name === name) return;
     db.prepare('UPDATE workspaces SET name = ? WHERE id = ?').run(name, workspaceId);
     db.prepare(`UPDATE quotes SET revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND status IN ('sent','viewed','revision_requested')`).run(now, workspaceId);
+    // Invitations that have not gone out yet must carry the new name too.
+    refreshPendingInvitations(db, workspaceId);
   }).immediate();
 }
 

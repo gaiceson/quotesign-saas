@@ -2,8 +2,10 @@ import { deflateSync } from 'node:zlib';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Db } from '@/lib/db';
 import { listEntityAudit } from '@/lib/audit';
+import sharp from 'sharp';
+import { CLIENT_LINK } from '@/lib/email/send';
 import { sha256Hex } from '@/lib/tokens';
-import { MAX_SIGNATURE_BYTES, VIEW_WINDOW_SEC, buildSnapshot, parseSignatureImage, parseSnapshot, recordView, requestRevision, verifySignature } from '@/lib/services/portal';
+import { MAX_SIGNATURE_BYTES, MIN_SIGNATURE_INK, VIEW_WINDOW_SEC, buildSnapshot, parseSignatureImage, parseSnapshot, recordView, requestRevision, verifySignature } from '@/lib/services/portal';
 import { archiveQuote, countActiveQuotes, resolveQuote, sendQuote, updateQuote } from '@/lib/services/quotes';
 import { DAY, EXE, JPG, NOW, PNG, SIGNATURE, accept, addonId, count, dataUrl, detailOf, expectCode, makePng, makeScenario, outbox, pngChunk, PNG_SIGNATURE, quoteInput, testDb, type Scenario } from '../helpers';
 
@@ -117,6 +119,40 @@ describe('signature image', () => {
 
   it('treats an untouched (fully transparent) canvas as no signature', async () => {
     await expectCode(() => parseSignatureImage(dataUrl(makePng(600, 180, { ink: false }))), 'signature_required');
+  });
+
+  /** A 600×180 canvas with `pixels` pixels of one colour on a transparent background. */
+  const stroke = (rgba: [number, number, number, number], pixels: number) => {
+    const stride = 600 * 4 + 1;
+    const raw = Buffer.alloc(stride * 180);
+    for (let i = 0; i < pixels; i++) raw.set(rgba, 90 * stride + 1 + i * 4);
+    return dataUrl(Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr(600, 180)), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]));
+  };
+
+  it.each([
+    ['white ink', stroke([255, 255, 255, 255], 400)],
+    ['ink that is fully transparent', stroke([0, 0, 0, 0], 400)],
+    ['ink too faint to see on paper', stroke([0, 0, 0, 40], 400)],
+    ['a light grey smudge', stroke([230, 230, 230, 255], 400)],
+    ['a single dot', stroke([22, 32, 46, 255], MIN_SIGNATURE_INK - 1)],
+  ])('treats %s as no signature', async (_label, v) => {
+    await expectCode(() => parseSignatureImage(v), 'signature_required');
+  });
+
+  it('accepts the smallest mark that counts as a signature, in any dark colour', () => {
+    expect(() => parseSignatureImage(stroke([22, 32, 46, 255], MIN_SIGNATURE_INK))).not.toThrow();
+    expect(() => parseSignatureImage(stroke([0, 0, 160, 255], 200))).not.toThrow();
+    expect(() => parseSignatureImage(stroke([0, 0, 0, 128], 200))).not.toThrow();
+  });
+
+  it('rejects PNG variants the signature pad never produces, since their ink cannot be checked', async () => {
+    const drawn = sharp(PNG);
+    await expectCode(async () => parseSignatureImage(dataUrl(await drawn.clone().png({ palette: true }).toBuffer())), 'signature_invalid');
+    await expectCode(async () => parseSignatureImage(dataUrl(await drawn.clone().png({ progressive: true }).toBuffer())), 'signature_invalid');
+    await expectCode(async () => parseSignatureImage(dataUrl(await drawn.clone().toColourspace('rgb16').png().toBuffer())), 'signature_invalid');
+    // Re-encoded by another encoder with other filters and compression, the same drawing is still accepted.
+    const reencoded = await drawn.clone().png({ compressionLevel: 9, adaptiveFiltering: true }).toBuffer();
+    expect(parseSignatureImage(dataUrl(reencoded)).equals(reencoded)).toBe(true);
   });
 
   it('accepts a signer whose name is as long as a client name may be', async () => {
@@ -312,7 +348,9 @@ describe('accept & sign', () => {
     const [toClient] = outbox(db, 'quote_signed_copy');
     expect(toClient).toMatchObject({ to_email: 'jordan@acme.example' });
     expect(toClient!.body).toContain(docHash);
-    expect(toClient!.body).toContain(`/q/${s.token}/certificate`);
+    // The certificate link is filled in at delivery; the stored body never holds the token.
+    expect(toClient!.body).toContain(`${CLIENT_LINK}/certificate`);
+    expect(toClient!.body).not.toContain(s.token);
   });
 
   it('localises both emails independently', async () => {

@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { Db } from '@/lib/db';
 import { listAudit } from '@/lib/audit';
 import { getBranding, readLogo, renameWorkspace, updateBranding } from '@/lib/services/branding';
-import { EXE, expectCode, JPG, makeJpg, makePng, makeTenant, PNG, reload, setPlan, testDb } from '../helpers';
+import sharp from 'sharp';
+import { EXE, expectCode, JPG, jpgClaiming, makePng, makeTenant, PNG, reload, setPlan, testDb } from '../helpers';
 
 let db: Db;
 beforeEach(() => {
@@ -50,7 +51,10 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
     ['a JPG with only the right first bytes', () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 2)])],
     ['a JPG cut short', () => JPG.subarray(0, JPG.length - 2)],
     ['a JPG without a frame header', () => Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9])],
-    ['a JPG taller than 2000 pixels', () => makeJpg(100, 2001)],
+    ['a JPG that is only headers, without picture data', () => Buffer.concat([JPG.subarray(0, JPG.indexOf(Buffer.from([0xff, 0xda]))), Buffer.from([0xff, 0xd9])])],
+    ['a JPG with a script appended', () => Buffer.concat([JPG, Buffer.from('<script>alert(1)</script>')])],
+    ['a JPG taller than 2000 pixels', () => jpgClaiming(100, 2001)],
+    ['an indexed PNG without a palette', () => Buffer.concat([PNG.subarray(0, 25), Buffer.from([3]), PNG.subarray(26)])],
   ])('rejects %s as a logo', async (_label, file) => {
     const t = await makeTenant(db, { plan: 'business' });
     await expectCode(() => updateBranding(db, t.workspace, t.actor, { color: '', logo: file() }), 'logo_invalid');
@@ -60,8 +64,11 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
   it('accepts logos up to 2000 pixels a side', async () => {
     const t = await makeTenant(db, { plan: 'business' });
     updateBranding(db, t.workspace, t.actor, { color: '', logo: makePng(2000, 8) });
-    updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: makeJpg(2000, 2000) });
+    const photo = await sharp({ create: { width: 2000, height: 2000, channels: 3, background: '#1f4e79' } }).jpeg({ progressive: true }).toBuffer();
+    updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: photo });
     expect(readLogo(reload(db, t).workspace)).toMatchObject({ mime: 'image/jpeg' });
+    expect(readLogo(reload(db, t).workspace)!.bytes.equals(photo)).toBe(true);
+    await expectCode(async () => updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: await sharp({ create: { width: 2001, height: 10, channels: 3, background: '#1f4e79' } }).jpeg().toBuffer() }), 'logo_invalid');
   });
 
   it('removes the logo on request and hides branding after a downgrade', async () => {

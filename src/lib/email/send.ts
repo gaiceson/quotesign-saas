@@ -1,5 +1,8 @@
 import type { Db } from '../db';
-import { secretEnv } from '../env';
+import { CLIENT_LINK_PLACEHOLDER, CLIENT_LINK_RE } from '../db/schema';
+import { isPastDate, todayIso } from '../dates';
+import { getAppUrl, secretEnv } from '../env';
+import { getSecret, signQuoteToken } from '../tokens';
 import type { Locale } from '../types';
 import { renderEmail, type EmailTemplate, type EmailVars } from './templates';
 
@@ -14,6 +17,19 @@ export const MAX_EMAIL_ATTEMPTS = 5;
 const STRANDED_AFTER_MS = 2 * 60 * 1000;
 const RETRY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * Stands in for the client's magic link in a stored email. The link is a
+ * credential, so it is never written to the outbox: it is computed from the
+ * quote at the moment of delivery, which also means a regenerated link is
+ * picked up by emails that were still waiting.
+ */
+export const CLIENT_LINK = CLIENT_LINK_PLACEHOLDER;
+
+/** True when emails are really delivered (Resend); otherwise they are only recorded in the outbox. */
+export function emailDeliveryEnabled(env: Env = process.env): boolean {
+  return driver(env) === 'resend';
+}
+
 function driver(env: Env): 'resend' | 'log' {
   return (env.EMAIL_DRIVER ?? 'log').trim().toLowerCase() === 'resend' && secretEnv('RESEND_API_KEY', env) && env.EMAIL_FROM ? 'resend' : 'log';
 }
@@ -21,7 +37,7 @@ function driver(env: Env): 'resend' | 'log' {
 /** Outbox rows older than this are deleted by the daily job. */
 const RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
-const COLUMNS = 'id, to_email, template, subject, body, quote_id, token_version, quote_revision, attempts';
+const COLUMNS = 'id, to_email, template, subject, body, quote_id, recipient_gen, attempts';
 
 interface OutboxRow {
   id: number;
@@ -30,17 +46,14 @@ interface OutboxRow {
   subject: string;
   body: string;
   quote_id: string | null;
-  token_version: number | null;
-  quote_revision: number | null;
+  recipient_gen: number | null;
   /** Attempt number this worker holds the claim for. */
   attempts: number;
 }
 
-const LINK_RE = /\/q\/[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g;
-
-/** Removes client magic links from a stored email body. The link is a credential; once the email is out it has no reason to stay in the database. */
+/** Removes client magic links from text (bodies written before links were kept out of the outbox). */
 export function scrubLinks(body: string): string {
-  return body.replace(LINK_RE, '/q/[link removed]');
+  return body.replace(CLIENT_LINK_RE, '/q/[link removed]');
 }
 
 /**
@@ -67,18 +80,35 @@ function claimRetry(db: Db, id: number, now: number): OutboxRow | null {
   );
 }
 
+/** Emails addressed to the client of a quote; the others go to the workspace's own members. */
+const CLIENT_TEMPLATES: ReadonlySet<string> = new Set<EmailTemplate>(['quote_sent', 'quote_signed_copy']);
+
 /**
- * True when an email about a quote no longer describes it: the quote is gone or
- * archived, its link was replaced, or (for the "your quote is ready" email) it
- * was edited or already signed. Such an email must not go out late.
+ * Decides, at the moment of delivery, whether an email about a quote should
+ * still go out, and with which link. An email is dropped when it no longer
+ * matches the quote: the quote is gone or archived, it was re-addressed to
+ * somebody else, the invitation can no longer be acted on (signed, expired,
+ * awaiting the seller after a revision request) or a newer invitation exists.
  */
-function superseded(db: Db, row: OutboxRow): boolean {
-  if (!row.quote_id) return false;
-  const quote = db.prepare('SELECT status, revision, token_version, archived_at FROM quotes WHERE id = ?').get(row.quote_id) as
-    | { status: string; revision: number; token_version: number; archived_at: number | null }
+function prepare(db: Db, row: OutboxRow, env: Env, now: number): { text: string } | { cancel: string } {
+  if (!row.quote_id) return { text: row.body };
+  const quote = db.prepare('SELECT id, status, token_version, recipient_gen, client_email, valid_until, archived_at FROM quotes WHERE id = ?').get(row.quote_id) as
+    | { id: string; status: string; token_version: number; recipient_gen: number; client_email: string; valid_until: string | null; archived_at: number | null }
     | undefined;
-  if (!quote || quote.archived_at !== null || quote.token_version !== row.token_version) return true;
-  return row.template === 'quote_sent' && (quote.revision !== row.quote_revision || quote.status === 'accepted' || quote.status === 'draft');
+  if (!quote) return { cancel: 'quote deleted' };
+  if (quote.archived_at !== null) return { cancel: 'quote archived' };
+  if (CLIENT_TEMPLATES.has(row.template) && (quote.recipient_gen !== row.recipient_gen || quote.client_email.toLowerCase() !== row.to_email.toLowerCase())) {
+    return { cancel: 'recipient changed' };
+  }
+  if (row.template === 'quote_sent') {
+    if (quote.status !== 'sent' && quote.status !== 'viewed') return { cancel: 'quote no longer awaits a signature' };
+    if (isPastDate(quote.valid_until, todayIso(now))) return { cancel: 'quote expired' };
+    const newer = db.prepare(`SELECT 1 FROM email_outbox WHERE quote_id = ? AND template = 'quote_sent' AND id > ? AND status <> 'canceled' LIMIT 1`).get(quote.id, row.id);
+    if (newer) return { cancel: 'replaced by a newer email' };
+  }
+  if (row.template === 'quote_signed_copy' && quote.status !== 'accepted') return { cancel: 'quote is not signed' };
+  const link = `${getAppUrl(env)}/q/${signQuoteToken(getSecret(db, env), quote.id, quote.token_version)}`;
+  return { text: row.body.split(CLIENT_LINK).join(link) };
 }
 
 type Delivery = 'sent' | 'failed' | 'canceled';
@@ -88,17 +118,18 @@ type Delivery = 'sent' | 'failed' | 'canceled';
  * while that claim is still current, so a worker that outlived its lease can never
  * overwrite a later attempt's result. Never throws.
  */
-async function deliver(db: Db, row: OutboxRow, env: Env, fetchImpl: typeof fetch): Promise<Delivery> {
+async function deliver(db: Db, row: OutboxRow, env: Env, fetchImpl: typeof fetch, now: number = Date.now()): Promise<Delivery> {
   const mine = `id = ? AND status = 'queued' AND attempts = ?`;
   try {
-    if (superseded(db, row)) {
-      db.prepare(`UPDATE email_outbox SET status = 'canceled', error = 'superseded', body = ? WHERE ${mine}`).run(scrubLinks(row.body), row.id, row.attempts);
+    const ready = prepare(db, row, env, now);
+    if ('cancel' in ready) {
+      db.prepare(`UPDATE email_outbox SET status = 'canceled', error = ?, body = ? WHERE ${mine}`).run(ready.cancel, scrubLinks(row.body), row.id, row.attempts);
       return 'canceled';
     }
     const res = await fetchImpl('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: env.EMAIL_FROM, to: [row.to_email], subject: row.subject, text: row.body }),
+      body: JSON.stringify({ from: env.EMAIL_FROM, to: [row.to_email], subject: row.subject, text: ready.text }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw new Error(`Resend responded ${res.status}`);
@@ -106,7 +137,7 @@ async function deliver(db: Db, row: OutboxRow, env: Env, fetchImpl: typeof fetch
     return 'sent';
   } catch (e) {
     try {
-      db.prepare(`UPDATE email_outbox SET status = 'failed', error = ? WHERE ${mine}`).run(String(e).slice(0, 500), row.id, row.attempts);
+      db.prepare(`UPDATE email_outbox SET status = 'failed', error = ? WHERE ${mine}`).run(scrubLinks(String(e)).slice(0, 500), row.id, row.attempts);
     } catch {
       /* the database itself is unavailable; the row stays queued and is retried */
     }
@@ -124,11 +155,13 @@ async function deliver(db: Db, row: OutboxRow, env: Env, fetchImpl: typeof fetch
  * Callers queue from inside database transactions, so delivery never starts
  * here: it is deferred until the current synchronous work — and with it the
  * transaction — has finished, and it only proceeds if the row was committed.
- * `quote` ties the email to a quote link so a stale copy is never sent late.
+ *
+ * `quote` ties the email to a quote and to the recipient it was written for.
+ * Emails to the client must pass CLIENT_LINK wherever the magic link belongs.
  */
 export function queueEmail<K extends EmailTemplate>(
   db: Db,
-  msg: { workspaceId: string | null; to: string; template: K; locale: Locale; vars: EmailVars[K]; quote?: { id: string; tokenVersion: number; revision: number } },
+  msg: { workspaceId: string | null; to: string; template: K; locale: Locale; vars: EmailVars[K]; quote?: { id: string; recipientGen: number } },
   env: Env = process.env,
   fetchImpl: typeof fetch = fetch,
 ): number {
@@ -137,10 +170,10 @@ export function queueEmail<K extends EmailTemplate>(
   const id = Number(
     db
       .prepare(
-        `INSERT INTO email_outbox (workspace_id, to_email, template, locale, subject, body, status, quote_id, token_version, quote_revision, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO email_outbox (workspace_id, to_email, template, locale, subject, body, status, quote_id, recipient_gen, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(msg.workspaceId, msg.to, msg.template, msg.locale, subject, body, mode === 'resend' ? 'queued' : 'logged', msg.quote?.id ?? null, msg.quote?.tokenVersion ?? null, msg.quote?.revision ?? null, Date.now()).lastInsertRowid,
+      .run(msg.workspaceId, msg.to, msg.template, msg.locale, subject, body, mode === 'resend' ? 'queued' : 'logged', msg.quote?.id ?? null, msg.quote?.recipientGen ?? null, Date.now()).lastInsertRowid,
   );
   if (mode === 'resend') {
     queueMicrotask(() => {
@@ -153,6 +186,32 @@ export function queueEmail<K extends EmailTemplate>(
     });
   } else if (env.NODE_ENV !== 'test') console.info(`[quotesign:email] (log driver) to=${msg.to} subject="${subject}"`);
   return id;
+}
+
+/**
+ * Rewrites the invitation of a quote that is still waiting to be delivered, so a
+ * retry never sends an outdated title or total. Returns whether there was one.
+ */
+export function refreshPendingEmail<K extends EmailTemplate>(db: Db, quoteId: string, template: K, locale: Locale, vars: EmailVars[K]): boolean {
+  const { subject, body } = renderEmail(template, locale, vars);
+  return (
+    db
+      .prepare(`UPDATE email_outbox SET subject = ?, body = ?, locale = ? WHERE quote_id = ? AND template = ? AND status IN ('queued','failed') AND attempts < ?`)
+      .run(subject, body, locale, quoteId, template, MAX_EMAIL_ATTEMPTS).changes > 0
+  );
+}
+
+export type ClientEmailState = 'delivered' | 'pending' | 'failed' | 'canceled' | 'not_configured';
+
+/** What became of the latest email sent to the client of a quote, for the seller's quote page. */
+export function clientEmailState(db: Db, quoteId: string): { state: ClientEmailState; template: string; at: number; reason: string | null } | null {
+  const row = db
+    .prepare(`SELECT template, status, attempts, error, created_at FROM email_outbox WHERE quote_id = ? AND template IN ('quote_sent','quote_signed_copy') ORDER BY id DESC LIMIT 1`)
+    .get(quoteId) as { template: string; status: string; attempts: number; error: string | null; created_at: number } | undefined;
+  if (!row) return null;
+  const state: ClientEmailState =
+    row.status === 'sent' ? 'delivered' : row.status === 'logged' ? 'not_configured' : row.status === 'canceled' ? 'canceled' : row.status === 'failed' && row.attempts >= MAX_EMAIL_ATTEMPTS ? 'failed' : 'pending';
+  return { state, template: row.template, at: row.created_at, reason: row.error };
 }
 
 /**
@@ -175,9 +234,10 @@ export async function retryPendingEmails(db: Db, env: Env = process.env, fetchIm
   for (const { id } of ids) {
     // Each lease starts when it is actually taken, however long the earlier deliveries of this run took.
     // Overlapping runs select the same candidates; only the one that wins the claim sends.
-    const row = claimRetry(db, id, now + (Date.now() - startedAt));
+    const at = now + (Date.now() - startedAt);
+    const row = claimRetry(db, id, at);
     if (!row) continue;
-    const outcome = await deliver(db, row, env, fetchImpl);
+    const outcome = await deliver(db, row, env, fetchImpl, at);
     if (outcome === 'sent') result.sent += 1;
     else if (outcome === 'failed') result.failed += 1;
   }

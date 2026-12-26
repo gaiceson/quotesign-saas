@@ -11,6 +11,7 @@ import {
   getQuote,
   getQuoteDetail,
   listQuotes,
+  listQuotesPage,
   quoteLink,
   quotesCsvRows,
   quoteStats,
@@ -21,7 +22,8 @@ import {
   toFormValues,
   updateQuote,
 } from '@/lib/services/quotes';
-import { requestRevision } from '@/lib/services/portal';
+import { CLIENT_LINK } from '@/lib/email/send';
+import { lastRevisionRequest, recordView, requestRevision } from '@/lib/services/portal';
 import { renameWorkspace } from '@/lib/services/branding';
 import { ADDONS, NOW, DAY, accept, count, detailOf, expectCode, makeScenario, makeTenant, outbox, quoteInput, reload, setPlan, testDb } from '../helpers';
 
@@ -69,7 +71,10 @@ describe('creating quotes', () => {
     expect(mail).toMatchObject({ to_email: 'jordan@acme.example', locale: 'en' });
     expect(mail!.subject).toContain('Q-0001');
     expect(mail!.body).toContain('$1,650.00');
-    expect(mail!.body).toContain(quoteLink(db, s.detail.quote));
+    // The link itself is never stored; it is filled in when the email is delivered.
+    expect(mail!.body).toContain(CLIENT_LINK);
+    expect(mail!.body).not.toContain(s.token);
+    expect(db.prepare('SELECT quote_id, recipient_gen FROM email_outbox WHERE template = ?').get('quote_sent')).toEqual({ quote_id: s.quoteId, recipient_gen: 1 });
     expect(listEntityAudit(db, s.workspace.id, s.quoteId).map((a) => a.action)).toEqual(['quote.sent', 'quote.created']);
   });
 
@@ -332,17 +337,65 @@ describe('editing and sending', () => {
 
   it('issues a new link when an already-sent quote is re-addressed to another client', async () => {
     const s = await makeScenario(db);
-    updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientName: 'Blake Roe', clientCompany: 'Other Co', clientEmail: 'blake@other.example' }), { send: true, now: NOW });
+    const saved = updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientName: 'Blake Roe', clientCompany: 'Other Co', clientEmail: 'blake@other.example' }), { send: true, now: NOW });
+    expect(saved).toEqual({ linkReplaced: true });
     // The first client's link must neither show nor sign the second client's quote.
     expect(resolveQuote(db, s.token)).toBeNull();
     await expectCode(() => accept(db, s), 'link_invalid');
     const d = detailOf(db, s);
-    expect(d.quote).toMatchObject({ token_version: 2, client_name: 'Blake Roe', status: 'sent' });
+    expect(d.quote).toMatchObject({ token_version: 2, recipient_gen: 2, client_name: 'Blake Roe', status: 'sent' });
     const fresh = quoteLink(db, d.quote);
     expect(outbox(db, 'quote_sent').at(-1)).toMatchObject({ to_email: 'blake@other.example' });
-    expect(outbox(db, 'quote_sent').at(-1)!.body).toContain(fresh);
+    expect(db.prepare('SELECT recipient_gen FROM email_outbox WHERE template = ? ORDER BY id DESC').get('quote_sent')).toEqual({ recipient_gen: 2 });
     expect(resolveQuote(db, fresh.split('/q/')[1]!)?.quote.client_name).toBe('Blake Roe');
-    expect(listEntityAudit(db, s.workspace.id, s.quoteId).map((a) => a.action)).toContain('quote.link_regenerated');
+    const entry = listEntityAudit(db, s.workspace.id, s.quoteId).find((a) => a.action === 'quote.recipient_changed')!;
+    expect(entry.detail).toBe('Q-0001 · Jordan Lee / Acme Inc. / jordan@acme.example → Blake Roe / Other Co / blake@other.example · new link issued, tracking reset');
+  });
+
+  it.each([
+    ['name', { clientName: 'Jordan A. Lee' }],
+    ['company', { clientCompany: 'Acme Holdings' }],
+    ['email address', { clientEmail: 'jordan.lee@acme.example' }],
+  ])('treats a changed client %s as a new recipient', async (_label, patch) => {
+    const s = await makeScenario(db);
+    expect(updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput(patch), { now: NOW })).toEqual({ linkReplaced: true });
+    expect(resolveQuote(db, s.token)).toBeNull();
+    expect(detailOf(db, s).quote).toMatchObject({ token_version: 2, recipient_gen: 2 });
+  });
+
+  it('starts tracking over for the new recipient and keeps the first one’s activity to the workspace', async () => {
+    const s = await makeScenario(db);
+    const opened = resolveQuote(db, s.token)!;
+    expect(recordView(db, opened, '198.51.100.24', NOW + 60_000)).toBe(true);
+    requestRevision(db, { token: s.token, comment: 'Our budget is 1,200 — confidential', author: 'Jordan', ip: '198.51.100.24', now: NOW + 120_000 });
+    expect(detailOf(db, s).quote).toMatchObject({ status: 'revision_requested', view_count: 1 });
+    expect(lastRevisionRequest(db, detailOf(db, s).quote)).toMatchObject({ comment: 'Our budget is 1,200 — confidential' });
+
+    expect(updateQuote(db, s.workspace, s.actor, s.quoteId, quoteInput({ clientName: 'Blake Roe', clientEmail: 'blake@other.example' }), { now: NOW + 180_000 })).toEqual({ linkReplaced: true });
+    const d = detailOf(db, s);
+    expect(d.quote).toMatchObject({ status: 'sent', view_count: 0, first_viewed_at: null, last_viewed_at: null, recipient_gen: 2 });
+    // The new recipient is never shown what the first one wrote …
+    expect(lastRevisionRequest(db, d.quote)).toBeNull();
+    // … while the workspace keeps it, marked as belonging to the earlier recipient.
+    expect(d.revisions).toHaveLength(1);
+    expect(d.revisions[0]).toMatchObject({ recipient_gen: 1 });
+    // A page the first recipient still has open no longer counts as a view of this quote.
+    expect(recordView(db, opened, '198.51.100.99', NOW + 240_000)).toBe(false);
+    expect(detailOf(db, s).quote.view_count).toBe(0);
+
+    const fresh = resolveQuote(db, quoteLink(db, d.quote).split('/q/')[1]!)!;
+    expect(recordView(db, fresh, '203.0.113.50', NOW + 300_000)).toBe(true);
+    requestRevision(db, { token: quoteLink(db, d.quote).split('/q/')[1]!, comment: 'Can we start in May?', ip: '203.0.113.50', now: NOW + 360_000 });
+    expect(lastRevisionRequest(db, detailOf(db, s).quote)).toMatchObject({ comment: 'Can we start in May?', recipient_gen: 2 });
+    expect(detailOf(db, s).quote).toMatchObject({ status: 'revision_requested', view_count: 1, first_viewed_at: NOW + 300_000 });
+  });
+
+  it('does not count a view through a link that was regenerated after the page was loaded', async () => {
+    const s = await makeScenario(db);
+    const opened = resolveQuote(db, s.token)!;
+    regenerateLink(db, s.workspace.id, s.actor, s.quoteId);
+    expect(recordView(db, opened, '198.51.100.24', NOW + 60_000)).toBe(false);
+    expect(detailOf(db, s).quote).toMatchObject({ status: 'sent', view_count: 0 });
   });
 
   it('keeps the link when only the content changes, and for drafts', async () => {
@@ -479,6 +532,29 @@ describe('listing, stats and CSV', () => {
     expect(rows.map((r) => r.number)).toEqual(['Q-0004', 'Q-0003', 'Q-0002', 'Q-0001']);
     expect(Object.fromEntries(rows.map((r) => [r.id, r.display]))).toEqual({ [s.quoteId]: 'sent', [draft]: 'draft', [expired]: 'expired', [won]: 'accepted' });
     expect(rows.find((r) => r.id === won)!.total).toBe(2_000_000);
+  });
+
+  it('pages through the list and reports the full count', async () => {
+    const { s, draft, expired, won } = await pipeline();
+    const later = '2027-03-13';
+    const page = (offset: number, limit = 3, filter: Parameters<typeof listQuotesPage>[2] = 'all') => listQuotesPage(db, s.workspace.id, filter, later, { limit, offset });
+    expect(page(0).rows.map((r) => r.id)).toEqual([won, expired, draft]);
+    expect(page(0).total).toBe(4);
+    expect(page(3).rows.map((r) => r.id)).toEqual([s.quoteId]);
+    expect(page(8)).toEqual({ rows: [], total: 4 });
+    expect(page(-5, 1).rows.map((r) => r.id)).toEqual([won]);
+    // Counted after the status filter, so the page count matches what is shown.
+    expect(page(0, 3, 'expired')).toMatchObject({ total: 1 });
+    expect(listQuotesPage(db, s.workspace.id, 'all', later).rows).toHaveLength(4);
+    // Nothing is cut off silently however many quotes there are.
+    setPlan(db, s.workspace.id, 'business');
+    const ws = reload(db, s).workspace;
+    db.transaction(() => {
+      for (let i = 0; i < 520; i++) createQuote(db, ws, s.actor, quoteInput({ title: `Bulk ${i}` }), { send: false, now: NOW + i });
+    })();
+    expect(listQuotesPage(db, ws.id, 'all', later, { limit: 50, offset: 500 })).toMatchObject({ total: 524 });
+    expect(listQuotesPage(db, ws.id, 'all', later, { limit: 50, offset: 500 }).rows).toHaveLength(24);
+    expect(listQuotes(db, ws.id, 'all', later)).toHaveLength(524);
   });
 
   it('filters by status', async () => {

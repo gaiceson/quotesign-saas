@@ -8,11 +8,11 @@ import { computeTotals, lineTotal, type Totals } from '../quote-math';
 import { rateLimit } from '../rate-limit';
 import { sha256Hex } from '../tokens';
 import { optionalText, requireText } from '../validate';
-import { queueEmail } from '../email/send';
+import { CLIENT_LINK, queueEmail } from '../email/send';
 import { inspectPng } from '../files/image';
 import { listOwners } from './auth';
-import { dashboardLink, quoteLink, resolveQuote, type PortalContext } from './quotes';
-import type { QuoteItemRow, QuoteRow, SignatureRow, WorkspaceRow } from '../types';
+import { dashboardLink, resolveQuote, type PortalContext } from './quotes';
+import type { QuoteItemRow, QuoteRow, RevisionRow, SignatureRow, WorkspaceRow } from '../types';
 
 // ── View tracking ────────────────────────────────────────────────────
 
@@ -32,6 +32,9 @@ export function recordView(db: Db, ctx: PortalContext, ip: string, now: number =
       // The caller's copy may be stale (the page awaits between loading and recording), so read the row again.
       const quote = db.prepare('SELECT * FROM quotes WHERE id = ?').get(ctx.quote.id) as QuoteRow | undefined;
       if (!quote || quote.archived_at !== null) return false;
+      // The link this visitor opened was replaced in the meantime (new link, or the quote now belongs to
+      // another client): whatever they loaded, it is not a view of the current quote.
+      if (quote.token_version !== ctx.quote.token_version || quote.recipient_gen !== ctx.quote.recipient_gen) return false;
       if (quote.status !== 'sent' && quote.status !== 'viewed' && quote.status !== 'revision_requested') return false;
       // Keyed by delivery too: opening a re-sent quote counts even right after viewing the previous version.
       if (!rateLimit(db, `view:${quote.id}:${quote.sent_at ?? 0}:${ip}`, 1, VIEW_WINDOW_SEC, now).ok) return false;
@@ -72,14 +75,17 @@ export function recordView(db: Db, ctx: PortalContext, ip: string, now: number =
 export const MAX_SIGNATURE_BYTES = 256 * 1024;
 /** The signature pad is 600 × 180; this leaves room for high-density canvases without accepting decompression bombs. */
 const SIGNATURE_LIMITS = { maxDimension: 2000, maxDecodedBytes: 8 * 1024 * 1024 };
+/** Fewer visible pixels than this is a stray dot or an empty pad, not a signature (a 10-pixel stroke already has more). */
+export const MIN_SIGNATURE_INK = 30;
 const DATA_URL_RE = /^data:image\/png;base64,([A-Za-z0-9+/]+={0,2})$/;
 
 /**
  * Decodes the `data:image/png;base64,…` produced by the signature canvas.
  * The payload must be a complete PNG that actually decodes (chunk checksums and
- * pixel data are verified) and has sane dimensions; the MIME label alone is
- * never trusted. Throws `signature_required` when nothing was drawn — an empty
- * string or an untouched, fully transparent canvas.
+ * pixel data are verified), in the format a canvas produces, with sane
+ * dimensions; the MIME label alone is never trusted. Throws `signature_required`
+ * when nothing visible was drawn: an empty string, an untouched canvas, or
+ * strokes that would not show on the white certificate.
  */
 export function parseSignatureImage(dataUrl: unknown): Buffer {
   if (typeof dataUrl !== 'string' || !dataUrl.trim()) throw new AppError('signature_required');
@@ -90,8 +96,8 @@ export function parseSignatureImage(dataUrl: unknown): Buffer {
   const bytes = Buffer.from(m[1]!, 'base64');
   if (bytes.length > MAX_SIGNATURE_BYTES) throw new AppError('signature_invalid');
   const image = inspectPng(bytes, SIGNATURE_LIMITS);
-  if (!image) throw new AppError('signature_invalid');
-  if (image.blank) throw new AppError('signature_required');
+  if (!image || image.ink === null) throw new AppError('signature_invalid');
+  if (image.ink < MIN_SIGNATURE_INK) throw new AppError('signature_required');
   return bytes;
 }
 
@@ -228,8 +234,8 @@ export function acceptQuote(db: Db, input: AcceptInput): { signatureId: string; 
           to: quote.client_email,
           template: 'quote_signed_copy',
           locale: quote.locale,
-          vars: { workspaceName: workspace.name, signerName, number: quote.number, title: quote.title, total: money, docHash, link: `${quoteLink(db, quote)}/certificate` },
-          quote: { id: quote.id, tokenVersion: quote.token_version, revision: quote.revision },
+          vars: { workspaceName: workspace.name, signerName, number: quote.number, title: quote.title, total: money, docHash, link: `${CLIENT_LINK}/certificate` },
+          quote: { id: quote.id, recipientGen: quote.recipient_gen },
         });
       }
       return { signatureId, docHash, total };
@@ -244,6 +250,11 @@ export function acceptQuote(db: Db, input: AcceptInput): { signatureId: string; 
  * `revision` is the version the client was looking at; a request written against an
  * older version is refused so it cannot block a newer quote the client has not seen.
  */
+/** The change request the current recipient is waiting on. Requests of an earlier recipient stay with the workspace. */
+export function lastRevisionRequest(db: Db, quote: Pick<QuoteRow, 'id' | 'recipient_gen'>): RevisionRow | null {
+  return (db.prepare('SELECT * FROM quote_revisions WHERE quote_id = ? AND recipient_gen = ? ORDER BY id DESC LIMIT 1').get(quote.id, quote.recipient_gen) as RevisionRow | undefined) ?? null;
+}
+
 export function requestRevision(db: Db, input: { token: string; revision?: number; comment: unknown; author?: unknown; ip: string; now?: number }): void {
   const now = input.now ?? Date.now();
   const raw = typeof input.comment === 'string' ? input.comment.replace(/\r\n?/g, '\n').trim() : '';
@@ -260,12 +271,13 @@ export function requestRevision(db: Db, input: { token: string; revision?: numbe
     if (input.revision !== undefined && input.revision !== quote.revision) throw new AppError('quote_changed');
 
     db.prepare(`UPDATE quotes SET status = 'revision_requested', updated_at = ? WHERE id = ?`).run(now, quote.id);
-    db.prepare('INSERT INTO quote_revisions (quote_id, workspace_id, author, comment, quote_revision, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    db.prepare('INSERT INTO quote_revisions (quote_id, workspace_id, author, comment, quote_revision, recipient_gen, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
       quote.id,
       workspace.id,
       author,
       raw,
       quote.revision,
+      quote.recipient_gen,
       input.ip,
       now,
     );

@@ -3,9 +3,10 @@ import { inflateSync } from 'node:zlib';
 /**
  * Structural validation of uploaded images without an image library.
  * A file that passes is one a browser can actually decode: for PNG every chunk
- * checksum is verified and the pixel data is inflated and measured against the
- * dimensions in the header; for JPEG the segment chain is walked to the frame
- * header. The client-supplied MIME type is never trusted.
+ * checksum is verified, the chunk layout is checked and the pixel data is
+ * inflated and measured against the dimensions in the header; for JPEG the
+ * whole marker chain is walked, from the tables and frame header through every
+ * scan to the end marker. The client-supplied MIME type is never trusted.
  */
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -17,6 +18,8 @@ const PNG_FORMATS: Record<number, { channels: number; depths: number[] }> = {
   4: { channels: 2, depths: [8, 16] },
   6: { channels: 4, depths: [8, 16] },
 };
+/** Chunks a decoder must understand. Any other chunk whose name starts with a capital letter makes the file undecodable. */
+const PNG_CRITICAL = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND']);
 /** Adam7 passes: [x start, y start, x step, y step]. */
 const ADAM7 = [
   [0, 0, 8, 8],
@@ -54,8 +57,53 @@ export interface ImageLimits {
 export interface ImageInfo {
   width: number;
   height: number;
-  /** PNG only: every sample is zero, i.e. a fully transparent (or all-black) image such as an untouched canvas. */
-  blank: boolean;
+  /**
+   * PNG only: how many pixels would be visible on a white page (after blending
+   * transparency), i.e. how much was actually drawn. Measured for the formats a
+   * canvas produces — 8 bits per sample, not interlaced, no palette — and null
+   * for every other PNG and for JPEG.
+   */
+  ink: number | null;
+}
+
+/** A pixel counts as ink when, blended onto white, it is clearly darker than the page (luminance below this, of 255). */
+const INK_LUMINANCE = 200;
+
+function paeth(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+/** Reverses the PNG scanline filters of an 8-bit image and counts the pixels that show on white. */
+function countInk(raw: Buffer, width: number, height: number, channels: number): number {
+  const rowBytes = width * channels;
+  let prev = new Uint8Array(rowBytes);
+  let cur = new Uint8Array(rowBytes);
+  const hasAlpha = channels === 2 || channels === 4;
+  const colour = channels >= 3;
+  let ink = 0;
+  for (let y = 0; y < height; y++) {
+    const start = y * (rowBytes + 1);
+    const filter = raw[start]!;
+    for (let i = 0; i < rowBytes; i++) {
+      const x = raw[start + 1 + i]!;
+      const a = i >= channels ? cur[i - channels]! : 0;
+      const b = prev[i]!;
+      const c = i >= channels ? prev[i - channels]! : 0;
+      cur[i] = (filter === 0 ? x : filter === 1 ? x + a : filter === 2 ? x + b : filter === 3 ? x + ((a + b) >> 1) : x + paeth(a, b, c)) & 0xff;
+    }
+    for (let p = 0; p < rowBytes; p += channels) {
+      // Luminance × 1000, then blended over white by the alpha value.
+      const lum = colour ? 299 * cur[p]! + 587 * cur[p + 1]! + 114 * cur[p + 2]! : 1000 * cur[p]!;
+      const alpha = hasAlpha ? cur[p + channels - 1]! : 255;
+      if (alpha * lum + (255 - alpha) * 255_000 < INK_LUMINANCE * 255_000) ink += 1;
+    }
+    [prev, cur] = [cur, prev];
+  }
+  return ink;
 }
 
 /** Returns the image's properties, or null unless `input` is a complete, well-formed PNG within `limits`. */
@@ -65,6 +113,8 @@ export function inspectPng(input: Uint8Array, limits: ImageLimits): ImageInfo | 
 
   let header: { width: number; height: number; depth: number; type: number; interlaced: boolean } | null = null;
   const data: Buffer[] = [];
+  let palette = -1;
+  let dataEnded = false;
   let pos = 8;
   let ended = false;
   while (!ended) {
@@ -81,8 +131,19 @@ export function inspectPng(input: Uint8Array, limits: ImageLimits): ImageInfo | 
       // Compression and filter method must be 0; interlace 0 or 1.
       if (chunk[10] !== 0 || chunk[11] !== 0 || chunk[12]! > 1) return null;
     } else if (type === 'IHDR') return null;
-    else if (type === 'IDAT') data.push(chunk);
-    else if (type === 'IEND') ended = true;
+    else if (type === 'PLTE') {
+      // One palette, before the pixel data, in whole RGB entries.
+      if (palette >= 0 || data.length > 0 || length === 0 || length % 3 !== 0 || length > 768) return null;
+      palette = length / 3;
+    } else if (type === 'IDAT') {
+      // The pixel data is one uninterrupted run of chunks.
+      if (dataEnded) return null;
+      data.push(chunk);
+    } else if (type === 'IEND') {
+      if (length !== 0) return null;
+      ended = true;
+    } else if (type.charCodeAt(0) < 0x61 && !PNG_CRITICAL.has(type)) return null;
+    if (type !== 'IDAT' && data.length > 0) dataEnded = true;
     pos = end;
   }
   // Nothing may follow IEND: trailing bytes are how other files get smuggled inside an "image".
@@ -92,6 +153,10 @@ export function inspectPng(input: Uint8Array, limits: ImageLimits): ImageInfo | 
   const format = PNG_FORMATS[header.type];
   if (!format || !format.depths.includes(header.depth)) return null;
   if (width < 1 || height < 1 || width > limits.maxDimension || height > limits.maxDimension) return null;
+  // An indexed image is undecodable without its palette, and the palette cannot outgrow the bit depth.
+  if (header.type === 3 && (palette < 0 || palette > 1 << header.depth)) return null;
+  // Greyscale images must not carry one at all.
+  if ((header.type === 0 || header.type === 4) && palette >= 0) return null;
 
   const bitsPerPixel = format.channels * header.depth;
   const rows: [rowBytes: number, count: number][] = header.interlaced
@@ -112,43 +177,85 @@ export function inspectPng(input: Uint8Array, limits: ImageLimits): ImageInfo | 
   }
   if (raw.length !== expected) return null;
 
-  let blank = true;
   let offset = 0;
   for (const [rowBytes, count] of rows) {
     for (let y = 0; y < count; y++) {
       if (raw[offset]! > 4) return null; // unknown scanline filter
-      if (blank) for (let i = offset + 1; i <= offset + rowBytes; i++) if (raw[i] !== 0) blank = false;
       offset += rowBytes + 1;
     }
   }
-  return { width, height, blank };
+  const measurable = header.depth === 8 && !header.interlaced && header.type !== 3;
+  return { width, height, ink: measurable ? countInk(raw, width, height, format.channels) : null };
 }
 
-/** Returns the image's dimensions, or null unless `input` is a JPEG with a readable frame header that runs to its end marker. */
+/**
+ * Returns the image's dimensions, or null unless `input` is a JPEG that
+ * browsers decode: baseline, extended or progressive Huffman coding, with its
+ * quantisation and Huffman tables, one frame header, at least one scan with
+ * data, and the end marker as the last two bytes.
+ */
 export function inspectJpeg(input: Uint8Array, limits: Pick<ImageLimits, 'maxDimension'>): ImageInfo | null {
   const buf = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
   if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
-  if (buf[buf.length - 2] !== 0xff || buf[buf.length - 1] !== 0xd9) return null;
+  let frame: { width: number; height: number } | null = null;
+  let quantTables = 0;
+  let huffmanTables = 0;
+  let scans = 0;
   let pos = 2;
   for (;;) {
-    if (pos + 4 > buf.length || buf[pos] !== 0xff) return null;
+    if (pos + 2 > buf.length || buf[pos] !== 0xff) return null;
     const marker = buf[pos + 1]!;
     if (marker === 0xff) {
-      pos += 1; // fill byte
+      pos += 1; // fill byte before a marker
       continue;
     }
-    // Start of scan or end of image before any frame header: not a usable picture.
-    if (marker === 0xda || marker === 0xd9) return null;
+    if (marker === 0xd9) {
+      // End of image: must close a picture that has a frame and a scan, and nothing may follow.
+      return frame && scans > 0 && pos + 2 === buf.length ? { ...frame, ink: null } : null;
+    }
+    // Restart markers only occur inside scan data; a second start-of-image or a reserved marker is malformed.
+    if (marker === 0xd8 || marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) return null;
+    if (pos + 4 > buf.length) return null;
     const length = buf.readUInt16BE(pos + 2);
-    if (length < 2 || pos + 2 + length > buf.length) return null;
-    const isFrameHeader = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-    if (isFrameHeader) {
-      if (length < 8) return null;
+    const next = pos + 2 + length;
+    if (length < 2 || next > buf.length) return null;
+
+    if (marker === 0xdb) quantTables += 1;
+    else if (marker === 0xc4) huffmanTables += 1;
+    else if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (frame) return null;
+      const components = buf[pos + 9];
+      if (length < 8 || components === undefined || ![1, 3, 4].includes(components) || length !== 8 + 3 * components) return null;
+      if (buf[pos + 4] !== 8) return null; // browsers only show 8-bit samples
       const height = buf.readUInt16BE(pos + 5);
       const width = buf.readUInt16BE(pos + 7);
       if (width < 1 || height < 1 || width > limits.maxDimension || height > limits.maxDimension) return null;
-      return { width, height, blank: false };
+      frame = { width, height };
+    } else if (marker >= 0xc0 && marker <= 0xcf) {
+      // Lossless, hierarchical and arithmetic-coded frames: valid JPEG, but browsers do not show them.
+      return null;
+    } else if (marker === 0xda) {
+      if (!frame || quantTables === 0 || huffmanTables === 0) return null;
+      const components = buf[pos + 4];
+      if (components === undefined || components < 1 || components > 4 || length !== 6 + 2 * components) return null;
+      // Entropy-coded data runs until the next marker that is neither a stuffed zero nor a restart marker.
+      let p = next;
+      for (;;) {
+        const at = buf.indexOf(0xff, p);
+        if (at < 0 || at + 1 >= buf.length) return null;
+        const following = buf[at + 1]!;
+        if (following === 0x00 || (following >= 0xd0 && following <= 0xd7)) p = at + 2;
+        else if (following === 0xff) p = at + 1;
+        else {
+          p = at;
+          break;
+        }
+      }
+      if (p === next) return null; // a scan without any data
+      scans += 1;
+      pos = p;
+      continue;
     }
-    pos += 2 + length;
+    pos = next;
   }
 }

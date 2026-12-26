@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { renameWorkspaceAction, updateBrandingAction } from '@/app/actions';
+import { renameWorkspaceAction, updateBrandingAction, updateNotificationLanguageAction } from '@/app/actions';
 import { Flash, type SearchParams } from '@/components/Flash';
 import { requireAuth } from '@/lib/auth/current';
 import { getI18n } from '@/lib/i18n/server';
@@ -33,6 +33,19 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
         <p className="hint">
           {t.account}: {user.name} · {user.email}
         </p>
+        <form action={updateNotificationLanguageAction} className="form-grid" data-testid="language-form">
+          <div>
+            <label htmlFor="locale">{t.notifyLanguage}</label>
+            <select id="locale" name="locale" defaultValue={user.locale}>
+              <option value="en">English</option>
+              <option value="ko">한국어</option>
+            </select>
+          </div>
+          <div>
+            <button className="btn">{d.common.save}</button>
+          </div>
+        </form>
+        <p className="hint">{t.notifyLanguageHint}</p>
       </section>
 
       <section className="card">

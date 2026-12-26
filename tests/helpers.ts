@@ -41,16 +41,30 @@ export function makePng(width = 600, height = 180, opts: { ink?: boolean } = {})
   return Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-/** A minimal JPEG with a well-formed segment chain: SOI, JFIF header, frame header, EOI. */
-export function makeJpg(width = 320, height = 120): Buffer {
-  const sof = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, 0, 0, 0, 0, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
-  sof.writeUInt16BE(height, 5);
-  sof.writeUInt16BE(width, 7);
-  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0', 'latin1'), sof, Buffer.from([0xff, 0xd9])]);
+/**
+ * A real 64 × 24 baseline JPEG (flat colour, 4:2:0), encoded by libvips. Kept
+ * inline so fixtures stay synchronous; tests/unit/image.test.ts checks that an
+ * independent decoder still reads it.
+ */
+export const JPG = Buffer.from(
+  '/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAYAEADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAQF/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AmwGigAAAAAAAAAAAAAAf/9k=',
+  'base64',
+);
+const JPG_FRAME_HEADER = JPG.indexOf(Buffer.from([0xff, 0xc0]));
+
+/**
+ * The JPG fixture with other dimensions written into its frame header. The
+ * file stays well-formed, but its scan no longer matches the stated size, so use
+ * it only to exercise size limits — never as an example of a valid picture.
+ */
+export function jpgClaiming(width: number, height: number): Buffer {
+  const copy = Buffer.from(JPG);
+  copy.writeUInt16BE(height, JPG_FRAME_HEADER + 5);
+  copy.writeUInt16BE(width, JPG_FRAME_HEADER + 7);
+  return copy;
 }
 
 export const PNG = makePng();
-export const JPG = makeJpg();
 export const EXE = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 0)]);
 export const dataUrl = (bytes: Buffer, mime = 'image/png') => `data:${mime};base64,${bytes.toString('base64')}`;
 export const SIGNATURE = dataUrl(PNG);

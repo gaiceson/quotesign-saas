@@ -17,8 +17,10 @@ export function resolveDbPath(url: string | undefined = process.env.DATABASE_URL
 export function migrate(db: Db): void {
   const current = db.pragma('user_version', { simple: true }) as number;
   for (let i = current; i < MIGRATIONS.length; i++) {
+    const step = MIGRATIONS[i]!;
     db.transaction(() => {
-      db.exec(MIGRATIONS[i]!);
+      if (typeof step === 'string') db.exec(step);
+      else step(db);
       db.pragma(`user_version = ${i + 1}`);
     })();
   }
