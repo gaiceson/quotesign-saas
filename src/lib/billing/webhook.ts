@@ -1,7 +1,7 @@
 import type { Db } from '../db';
 import { logAudit } from '../audit';
 import { billingConfigured, createCheckout, CreemRejected, fetchSubscription, planForProduct, productForPlan, upgradeSubscription, type PaidPlan, type RemoteSubscription } from './creem';
-import { duplicateSubscriptions, getSubscription, refreshEntitlement, renewingSubscriptions, subscriptionsOf, type SubscriptionState } from './entitlement';
+import { duplicateSubscriptions, entitles, getSubscription, refreshEntitlement, renewingSubscriptions, subscriptionsOf, type SubscriptionState } from './entitlement';
 import { AppError } from '../errors';
 import { effectivePlan } from '../plans';
 import type { Actor, WorkspaceRow } from '../types';
@@ -48,7 +48,9 @@ const PENDING_EVENT_MS = 30 * DAY_MS;
 /** An upgrade Creem was asked for counts as "being confirmed" for this long; after that the owner may ask again. */
 export const PENDING_UPGRADE_MS = 60 * 60 * 1000;
 /** A purchase is never decided on a partial look at a workspace's subscriptions: beyond this many, it is refused. */
-const RECONCILE_LIMIT = 25;
+export const RECONCILE_LIMIT = 25;
+/** A checkout that was opened for a workspace and plan is handed out again for this long instead of opening another one. */
+export const CHECKOUT_REUSE_MS = 10 * 60 * 1000;
 
 function rec(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -147,11 +149,11 @@ type Source = 'Creem' | { actor: Actor; workspaceId: string };
 const turns = new Map<string, Promise<unknown>>();
 
 /**
- * Runs `task` when everything queued earlier under the same key has finished. Keys are subscription
- * ids — a lookup at Creem and the recording of its answer are one turn, so an answer is never
- * recorded after a newer one — and `workspace:<id>` for purchases, so two purchases for one workspace
- * are decided one after the other. A purchase takes subscription turns while it holds its workspace's;
- * nothing takes them the other way round.
+ * Runs `task` when everything queued earlier under the same key has finished. Keys are
+ * `subscription:<id>` — a lookup at Creem and the recording of its answer are one turn, so an answer
+ * is never recorded after a newer one — and `workspace:<id>` for purchases, so two purchases for one
+ * workspace are decided one after the other. A purchase takes subscription turns while it holds its
+ * workspace's; nothing takes them the other way round.
  * (This holds within one server process, which is how QuoteSign is run; `lookup_seq` below keeps a
  * second process from putting an older answer over a newer one.)
  */
@@ -168,8 +170,16 @@ function inTurn<T>(key: string, task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** A number that only grows, taken right before Creem is asked: the order of answers, independent of any clock. */
-function nextSeq(db: Db): number {
+function inSubscriptionTurn<T>(subscriptionId: string, task: () => Promise<T>): Promise<T> {
+  return inTurn(`subscription:${subscriptionId}`, task);
+}
+
+/**
+ * A number that only grows, taken right before Creem is asked: the order of answers, independent of
+ * any clock. An operator's decision takes one too, so an answer that was asked for before the
+ * decision does not undo it.
+ */
+export function nextSeq(db: Db): number {
   const row = db.prepare(`INSERT INTO app_meta (key, value) VALUES ('billing_lookup_seq', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 RETURNING value`).get() as { value: string | number };
   return Number(row.value);
 }
@@ -200,8 +210,12 @@ function applySnapshot(db: Db, id: string, remote: RemoteSubscription, env: Env,
       const renewingBefore = owner ? renewingSubscriptions(db, owner.id, at) : undefined;
       const stated = Number.isFinite(remote.periodEnd) ? remote.periodEnd : null;
       const paidThrough = known.paid_through === null || stated === null ? known.paid_through : Math.min(known.paid_through, stated);
+      // (Whose it is stays in dispute if it was: the time left on it still goes to somebody.)
       db.prepare(
-        `UPDATE billing_subscriptions SET state = 'canceled', period_end = COALESCE(?, period_end), paid_through = ?, event_at = ?, lookup_seq = ?, unresolved = NULL, disputed_workspace_id = NULL, pending_plan = NULL, pending_since = NULL WHERE id = ?`,
+        `UPDATE billing_subscriptions
+            SET state = 'canceled', period_end = COALESCE(?, period_end), paid_through = ?, event_at = ?, lookup_seq = ?,
+                unresolved = CASE WHEN disputed_workspace_id IS NOT NULL THEN 'owner' END, pending_plan = NULL, pending_since = NULL
+          WHERE id = ?`,
       ).run(stated, paidThrough, at, seq, id);
       if (owner) refreshEntitlement(db, owner.id, at, by, renewingBefore);
       return { outcome: 'recorded', workspaceId: owner?.id ?? null };
@@ -224,18 +238,26 @@ function applySnapshot(db: Db, id: string, remote: RemoteSubscription, env: Env,
 
   // A renewing subscription whose answer leaves out the period keeps the one Creem stated before.
   const periodEnd = Number.isFinite(remote.periodEnd) ? remote.periodEnd : state === 'active' ? (known?.period_end ?? null) : null;
-  const paidThrough = paidThroughOf(state, periodEnd);
   const renewingBefore = owner ? renewingSubscriptions(db, owner.id, at) : undefined;
+  // A dispute, once there is one, lasts until the records positively agree again or an operator has
+  // decided: an answer that merely leaves the workspace out settles nothing.
+  const standing = remote.workspaceId === null && known?.disputed_workspace_id ? (workspaceById(db, known.disputed_workspace_id)?.id ?? null) : null;
+  const claimant = known?.owner_confirmed_at ? null : (otherClaimant(db, id, remote, owner?.id ?? null) ?? standing);
+  // While it is in dispute, a subscription gives the workspace that has it no more than it did before:
+  // not a higher plan, not more time. What Creem says in full is recorded once the dispute is over.
+  const held = claimant !== null && known !== null && owner !== null;
+  const granted = held && known.plan !== null && RANK[known.plan] < RANK[plan] ? known.plan : plan;
+  const stated = paidThroughOf(state, periodEnd);
+  const paidThrough = !held ? stated : known.plan === null || known.paid_through === null || stated === null ? null : Math.min(known.paid_through, stated);
   // An upgrade that was asked for is confirmed once Creem shows that plan (or a better one) with time
   // paid on it, and given up on after an hour.
   let pendingPlan = known?.pending_plan ?? null;
   let gaveUp: string | null = null;
-  if (pendingPlan && RANK[plan] >= RANK[pendingPlan] && paidThrough !== null && paidThrough > at) pendingPlan = null;
+  if (pendingPlan && RANK[granted] >= RANK[pendingPlan] && paidThrough !== null && paidThrough > at) pendingPlan = null;
   else if (pendingPlan && at - (known?.pending_since ?? 0) >= PENDING_UPGRADE_MS) {
     gaveUp = pendingPlan;
     pendingPlan = null;
   }
-  const claimant = known?.owner_confirmed_at ? null : otherClaimant(db, id, remote, owner?.id ?? null);
   db.prepare(
     `INSERT INTO billing_subscriptions (id, workspace_id, state, plan, event_at, period_end, paid_through, created_at, lookup_seq, checked_at, unresolved, disputed_workspace_id)
      VALUES (@id, @owner, @state, @plan, @at, @periodEnd, @paidThrough, @at, @seq, @at, @unresolved, @claimant)
@@ -243,9 +265,12 @@ function applySnapshot(db: Db, id: string, remote: RemoteSubscription, env: Env,
        workspace_id = COALESCE(billing_subscriptions.workspace_id, excluded.workspace_id),
        state = excluded.state, plan = excluded.plan, event_at = excluded.event_at, period_end = excluded.period_end, paid_through = excluded.paid_through,
        lookup_seq = excluded.lookup_seq, unresolved = excluded.unresolved, disputed_workspace_id = excluded.disputed_workspace_id,
+       closed_at = CASE WHEN excluded.state = 'canceled' THEN billing_subscriptions.closed_at END,
        pending_plan = @pendingPlan, pending_since = CASE WHEN @pendingPlan IS NULL THEN NULL ELSE billing_subscriptions.pending_since END`,
-  ).run({ id, owner: owner?.id ?? null, state, plan, at, periodEnd, paidThrough, seq, pendingPlan, unresolved: claimant ? 'owner' : null, claimant });
-  if (claimant && known?.unresolved !== 'owner') {
+  ).run({ id, owner: owner?.id ?? null, state, plan: granted, at, periodEnd, paidThrough, seq, pendingPlan, unresolved: claimant ? 'owner' : null, claimant });
+  // The checkout that was open for the workspace has done its work.
+  if (!known && owner) db.prepare('DELETE FROM billing_checkouts WHERE workspace_id = ?').run(owner.id);
+  if (claimant && !known?.disputed_workspace_id) {
     console.error(`[quotesign:billing] subscription ${id} is attributed to more than one workspace (${owner?.id ?? 'no owner yet'}, ${claimant}); nothing more is sold to them until an operator has decided (npm run billing:resolve)`);
     if (owner) {
       const detail = `subscription ${id}: the payment records also attribute it to another workspace; plan changes are on hold until support has checked it`;
@@ -258,7 +283,7 @@ function applySnapshot(db: Db, id: string, remote: RemoteSubscription, env: Env,
   if (remote.customerId && remote.customerId !== owner.billing_customer_id) db.prepare('UPDATE workspaces SET billing_customer_id = ? WHERE id = ?').run(remote.customerId, owner.id);
   const after = refreshEntitlement(db, owner.id, at, by, renewingBefore) ?? owner;
   if (gaveUp) {
-    const detail = `upgrade to ${gaveUp} was requested, but an hour later subscription ${id} shows ${plan} (${state}); it can be requested again`;
+    const detail = `upgrade to ${gaveUp} was requested, but an hour later subscription ${id} shows ${granted} (${state}); it can be requested again`;
     logAudit(db, { workspaceId: owner.id, actor: { type: 'system', label: 'QuoteSign' }, action: 'billing.plan_changed', entityType: 'workspace', entityId: owner.id, detail, now: at });
     console.error(`[quotesign:billing] workspace ${owner.id}: ${detail}`);
   }
@@ -308,7 +333,7 @@ async function inspectNow(db: Db, id: string, env: Env, fetchImpl: typeof fetch,
 }
 
 function inspect(db: Db, id: string, env: Env, fetchImpl: typeof fetch, now: number | undefined, source: Source): Promise<Applied> {
-  return inTurn(id, () => inspectNow(db, id, env, fetchImpl, now, source));
+  return inSubscriptionTurn(id, () => inspectNow(db, id, env, fetchImpl, now, source));
 }
 
 /**
@@ -332,7 +357,9 @@ function inspect(db: Db, id: string, env: Env, fetchImpl: typeof fetch, now: num
 export async function handleBillingEvent(db: Db, event: CreemEvent, env: Env = process.env, fetchImpl: typeof fetch = fetch, now?: number): Promise<BillingOutcome> {
   const hint = hintOf(event);
   const subscriptionId = hint.subscriptionId;
-  const workspaceId = subscriptionId ? (workspaceById(db, hint.workspaceId)?.id ?? getSubscription(db, subscriptionId)?.workspace_id ?? null) : null;
+  const onRecord = getSubscription(db, subscriptionId);
+  // Whom the event concerns: the owner an operator confirmed, else the workspace it names, else the owner on record.
+  const workspaceId = !subscriptionId ? null : onRecord?.owner_confirmed_at ? onRecord.workspace_id : (workspaceById(db, hint.workspaceId)?.id ?? onRecord?.workspace_id ?? null);
   const claimed =
     db
       .prepare(
@@ -348,8 +375,8 @@ export async function handleBillingEvent(db: Db, event: CreemEvent, env: Env = p
         WHERE id = ? AND outcome IN (${RETRYABLE_SQL})`,
     ).run(subscriptionId, hint.workspaceId, workspaceId, event.id);
   }
-  return inTurn(subscriptionId, async (): Promise<BillingOutcome> => {
-    const prior = db.prepare('SELECT outcome FROM billing_events WHERE id = ?').get(event.id) as { outcome: string } | undefined;
+  return inSubscriptionTurn(subscriptionId, async (): Promise<BillingOutcome> => {
+    const prior =db.prepare('SELECT outcome FROM billing_events WHERE id = ?').get(event.id) as { outcome: string } | undefined;
     if (prior && !RETRYABLE.has(prior.outcome)) return 'duplicate';
     const applied = await inspectNow(db, subscriptionId, env, fetchImpl, now, 'Creem');
     // (Events that were `pending` are completed with the lookup; this is for one that had been set aside and was delivered again.)
@@ -402,8 +429,8 @@ export async function runBillingMaintenance(db: Db, env: Env = process.env, fetc
   const due = db
     .prepare(
       `SELECT id FROM billing_subscriptions
-        WHERE (state <> 'canceled' OR pending_plan IS NOT NULL OR (workspace_id IS NULL AND paid_through > @now))
-          AND (workspace_id IS NULL OR pending_plan IS NOT NULL OR paid_through IS NULL OR paid_through <= @soon)
+        WHERE (state <> 'canceled' OR pending_plan IS NOT NULL OR (workspace_id IS NULL AND paid_through > @now AND closed_at IS NULL))
+          AND (workspace_id IS NULL OR pending_plan IS NOT NULL OR paid_through IS NULL OR paid_through <= @soon OR checked_at IS NULL)
           AND (pending_plan IS NOT NULL OR COALESCE(checked_at, 0) <= @rested)
         ORDER BY COALESCE(checked_at, 0), id LIMIT @limit`,
     )
@@ -431,7 +458,7 @@ export async function confirmPendingUpgrade(db: Db, ws: WorkspaceRow, env: Env =
   const waiting = () => subscriptionsOf(db, ws.id).filter((s) => s.pending_plan !== null);
   if (billingConfigured(env)) {
     for (const { id } of waiting()) {
-      await inTurn(id, async () => {
+      await inSubscriptionTurn(id, async () => {
         // Looked at again here: someone else in the queue may just have asked.
         const sub = getSubscription(db, id);
         if (!sub?.pending_plan || (sub.checked_at ?? 0) > (now ?? Date.now()) - 30_000) return;
@@ -452,38 +479,54 @@ export async function confirmPendingUpgrade(db: Db, ws: WorkspaceRow, env: Env =
  */
 export type PlanChange = { kind: 'checkout'; url: string } | { kind: 'upgraded'; plan: PaidPlan } | { kind: 'pending' } | { kind: 'reconciled'; plan: PaidPlan };
 
+/**
+ * Payment notices still waiting that concern workspace @ws (`e` is the event, `s` its subscription's
+ * row, if any): those that name it or were attributed to it, and those about its subscriptions. Once
+ * an operator has confirmed whose a subscription is, its notices concern that workspace only,
+ * whatever they name.
+ */
+const WAITING_FOR = `
+  e.outcome = 'pending' AND e.subscription_id IS NOT NULL
+  AND CASE WHEN s.owner_confirmed_at IS NOT NULL THEN s.workspace_id = @ws
+           ELSE (e.workspace_id = @ws OR e.workspace_hint = @ws OR COALESCE(s.workspace_id = @ws, 0)) END`;
+/** Subscriptions of other workspaces, or of none, that the records also attribute to @ws and that still give something or may charge. */
+const ALSO_ATTRIBUTED = `
+  s.owner_confirmed_at IS NULL AND (s.workspace_id IS NULL OR s.workspace_id <> @ws) AND (s.state <> 'canceled' OR s.paid_through > @now)
+  AND (s.disputed_workspace_id = @ws OR EXISTS (SELECT 1 FROM billing_events h WHERE h.subscription_id = s.id AND h.workspace_hint = @ws))`;
+
 /** Subscriptions Creem has to be asked about before anything is sold to a workspace. */
 const OPEN_ITEMS = `
-  SELECT id FROM billing_subscriptions WHERE workspace_id = @ws AND (state <> 'canceled' OR pending_plan IS NOT NULL)
+  SELECT id FROM billing_subscriptions
+   WHERE workspace_id = @ws AND (state <> 'canceled' OR pending_plan IS NOT NULL OR (disputed_workspace_id IS NOT NULL AND paid_through > @now))
   UNION
-  SELECT id FROM billing_subscriptions s
-   WHERE s.state <> 'canceled' AND s.owner_confirmed_at IS NULL AND (s.workspace_id IS NULL OR s.workspace_id <> @ws)
-     AND (s.disputed_workspace_id = @ws OR EXISTS (SELECT 1 FROM billing_events e WHERE e.subscription_id = s.id AND e.workspace_hint = @ws))
+  SELECT s.id FROM billing_subscriptions s WHERE ${ALSO_ATTRIBUTED}
   UNION
-  SELECT subscription_id FROM billing_events
-   WHERE outcome = 'pending' AND subscription_id IS NOT NULL
-     AND (workspace_id = @ws OR workspace_hint = @ws OR subscription_id IN (SELECT id FROM billing_subscriptions WHERE workspace_id = @ws))`;
+  SELECT e.subscription_id FROM billing_events e LEFT JOIN billing_subscriptions s ON s.id = e.subscription_id WHERE ${WAITING_FOR}`;
+
+/** Ids of all subscriptions a purchase for the workspace would ask Creem about. */
+export function subscriptionsToCheck(db: Db, workspaceId: string, now: number = Date.now()): string[] {
+  return (db.prepare(`${OPEN_ITEMS} ORDER BY 1`).all({ ws: workspaceId, now }) as { id: string }[]).map((row) => row.id);
+}
 
 /**
- * Whether something about the workspace's payments is not settled: an event still waiting, a
+ * Whether something about the workspace's payments is not settled: a notice still waiting, a
  * subscription Creem could not say anything conclusive about, or one that the records attribute to
- * this workspace and to another. Reads the database only.
+ * this workspace and to another — also a cancelled one, for as long as it has paid time left.
+ * Reads the database only.
  */
-export function hasUnsettledBilling(db: Db, workspaceId: string): boolean {
+export function hasUnsettledBilling(db: Db, workspaceId: string, now: number = Date.now()): boolean {
   const row = db
     .prepare(
-      `SELECT 1 AS n FROM billing_events
-        WHERE outcome = 'pending' AND subscription_id IS NOT NULL
-          AND (workspace_id = @ws OR workspace_hint = @ws OR subscription_id IN (SELECT id FROM billing_subscriptions WHERE workspace_id = @ws))
+      `SELECT 1 AS n FROM billing_events e LEFT JOIN billing_subscriptions s ON s.id = e.subscription_id WHERE ${WAITING_FOR}
        UNION ALL
        SELECT 1 FROM billing_subscriptions s
-        WHERE s.state <> 'canceled'
-          AND ((s.workspace_id = @ws AND s.unresolved IS NOT NULL)
-            OR (s.owner_confirmed_at IS NULL AND (s.workspace_id IS NULL OR s.workspace_id <> @ws)
-                AND (s.disputed_workspace_id = @ws OR EXISTS (SELECT 1 FROM billing_events e WHERE e.subscription_id = s.id AND e.workspace_hint = @ws))))
+        WHERE s.workspace_id = @ws
+          AND ((s.state <> 'canceled' AND s.unresolved IS NOT NULL) OR (s.disputed_workspace_id IS NOT NULL AND (s.state <> 'canceled' OR s.paid_through > @now)))
+       UNION ALL
+       SELECT 1 FROM billing_subscriptions s WHERE ${ALSO_ATTRIBUTED}
        LIMIT 1`,
     )
-    .get({ ws: workspaceId });
+    .get({ ws: workspaceId, now });
   return row !== undefined;
 }
 
@@ -502,7 +545,7 @@ async function bringUpToDate(db: Db, workspaceId: string, source: Source, env: E
   /** Per subscription: the newest event about it that was there when Creem was last asked. */
   const asked = new Map<string, number>();
   for (let pass = 0; ; pass += 1) {
-    const ids = (open.all({ ws: workspaceId, limit: RECONCILE_LIMIT + 1 }) as { id: string }[]).map((row) => row.id);
+    const ids = (open.all({ ws: workspaceId, now: now ?? Date.now(), limit: RECONCILE_LIMIT + 1 }) as { id: string }[]).map((row) => row.id);
     if (ids.length > RECONCILE_LIMIT) throw new AppError('billing_unresolved');
     const todo = ids.filter((id) => !asked.has(id) || (newestEvent.get(id) as { n: number }).n > asked.get(id)!);
     if (todo.length === 0) return;
@@ -561,7 +604,7 @@ export async function startPlanChange(
       if (!hasLiveSubscription(workspace, clock()) || current === 'free' || RANK[plan] > RANK[current]) return null;
       return had !== 'free' && current === plan ? { kind: 'upgraded', plan } : { kind: 'reconciled', plan: current };
     };
-    if (hasUnsettledBilling(db, initial.id)) throw new AppError('billing_unresolved');
+    if (hasUnsettledBilling(db, initial.id, clock())) throw new AppError('billing_unresolved');
     const mine = subscriptionsOf(db, initial.id);
     if (mine.some((s) => s.pending_plan !== null)) return { kind: 'pending' };
     const workspace = workspaceById(db, initial.id) ?? initial;
@@ -570,17 +613,30 @@ export async function startPlanChange(
     if (!hasLiveSubscription(workspace, clock())) {
       // A subscription that is ending by itself (`canceling`) will not charge again; anything else that is not over might.
       if (mine.some((s) => s.state !== 'canceled' && s.state !== 'canceling')) throw new AppError('billing_recover');
-      return { kind: 'checkout', url: await createCheckout({ plan, workspaceId: workspace.id, email: actor.email }, env, fetchImpl) };
+      // One checkout per workspace and plan at a time: a second click, or a second tab, gets the one that is open.
+      const open = db.prepare('SELECT url, created_at FROM billing_checkouts WHERE workspace_id = ? AND plan = ?').get(workspace.id, plan) as { url: string; created_at: number } | undefined;
+      if (open && open.created_at <= clock() && clock() - open.created_at < CHECKOUT_REUSE_MS) return { kind: 'checkout', url: open.url };
+      const url = await createCheckout({ plan, workspaceId: workspace.id, email: actor.email }, env, fetchImpl);
+      db.prepare(
+        `INSERT INTO billing_checkouts (workspace_id, plan, url, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(workspace_id, plan) DO UPDATE SET url = excluded.url, created_at = excluded.created_at`,
+      ).run(workspace.id, plan, url, clock());
+      return { kind: 'checkout', url };
     }
 
     const subscriptionId = workspace.billing_subscription_id!;
+    // Another subscription of the workspace that is neither giving a plan nor over — paused, overdue — could
+    // start charging again next to the upgraded one: that is settled first, in the customer portal.
+    const dormant = () => subscriptionsOf(db, initial.id).some((s) => s.id !== subscriptionId && s.state !== 'canceled' && s.state !== 'canceling' && !entitles(s, clock()));
+    if (dormant()) throw new AppError('billing_recover');
     // The request, Creem's answer and the reading back are one turn: nothing else is recorded for the subscription in between.
-    return inTurn(subscriptionId, async (): Promise<PlanChange> => {
+    return inSubscriptionTurn(subscriptionId, async (): Promise<PlanChange> => {
       // A webhook may have been recorded while this waited for its turn: everything is looked at once more.
       const latest = workspaceById(db, initial.id) ?? workspace;
       const done = covered(latest);
       if (done) return done;
-      if (hasUnsettledBilling(db, initial.id) || latest.billing_subscription_id !== subscriptionId || !hasLiveSubscription(latest, clock())) throw new AppError('billing_unresolved');
+      if (hasUnsettledBilling(db, initial.id, clock()) || latest.billing_subscription_id !== subscriptionId || !hasLiveSubscription(latest, clock())) throw new AppError('billing_unresolved');
+      if (dormant()) throw new AppError('billing_recover');
       if (subscriptionsOf(db, initial.id).some((s) => s.pending_plan !== null)) return { kind: 'pending' };
 
       db.prepare('UPDATE billing_subscriptions SET pending_plan = ?, pending_since = ? WHERE id = ?').run(plan, clock(), subscriptionId);
@@ -596,8 +652,12 @@ export async function startPlanChange(
       } catch (e) {
         if (!(e instanceof AppError)) throw e;
       }
-      const after = workspaceById(db, initial.id) ?? latest;
-      return effectivePlan(after, clock()) === plan && getSubscription(db, subscriptionId)?.pending_plan == null ? { kind: 'upgraded', plan } : { kind: 'pending' };
+      // "Being confirmed" is only ever said while that is on record, so that the billing page says the same.
+      if (getSubscription(db, subscriptionId)?.pending_plan != null) return { kind: 'pending' };
+      if (effectivePlan(workspaceById(db, initial.id) ?? latest, clock()) === plan) return { kind: 'upgraded', plan };
+      // Creem took the request, and what it shows now is neither the new plan nor something to wait for.
+      console.error(`[quotesign:billing] workspace ${initial.id}: upgrade of subscription ${subscriptionId} to ${plan} was accepted, but the subscription does not show it and is not waited for`);
+      throw new AppError('billing_unconfirmed');
     });
   });
 }

@@ -41,6 +41,8 @@ export interface SubscriptionRow {
   pending_since: number | null;
   disputed_workspace_id: string | null;
   owner_confirmed_at: number | null;
+  /** When an operator closed it as over; the daily job then leaves it alone until Creem is heard from about it. */
+  closed_at: number | null;
 }
 
 const RANK: Record<PaidTier, number> = { pro: 1, business: 2 };

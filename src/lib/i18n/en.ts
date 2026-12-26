@@ -41,6 +41,8 @@ const errors: Record<ErrorCode, string> = {
     'Your previous subscription is not over yet: a payment is overdue or it is paused. Update the payment method or cancel it under “Manage subscription”, then try again — or write to us at the address on this page. Nothing was charged.',
   billing_unresolved:
     'We could not confirm the state of a subscription or payment that is already on record for this workspace, so nothing new was sold. Please try again in a few minutes; if this keeps happening, write to us at the address on this page. Nothing was charged.',
+  billing_unconfirmed:
+    'The upgrade request was sent, but the subscription does not show the new plan. Please do not try again yet: check “Manage subscription” for what was charged, or write to us at the address on this page.',
   color_invalid: 'Enter a colour as a 6-digit hex code, e.g. #2563eb.',
   logo_invalid: 'The logo must be a valid PNG or JPG, no larger than 1 MB and 2000 × 2000 pixels.',
   unknown: 'Something went wrong. Please try again.',

@@ -449,4 +449,26 @@ export const MIGRATIONS: Migration[] = [
     addColumn(db, 'billing_subscriptions', 'disputed_workspace_id', 'TEXT');
     addColumn(db, 'billing_subscriptions', 'owner_confirmed_at', 'INTEGER');
   },
+
+  // 8 ── billing: operator decisions kept apart from what tenants see, one open checkout per workspace and plan
+  (db) => {
+    addColumn(db, 'billing_subscriptions', 'closed_at', 'INTEGER');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS billing_resolutions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subscription_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        workspace_id TEXT,
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS billing_checkouts (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        plan TEXT NOT NULL,
+        url TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, plan)
+      );
+    `);
+  },
 ];

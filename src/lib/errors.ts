@@ -35,6 +35,7 @@ export const ERROR_CODES = [
   'billing_failed',
   'billing_recover',
   'billing_unresolved',
+  'billing_unconfirmed',
   'color_invalid',
   'logo_invalid',
   'unknown',

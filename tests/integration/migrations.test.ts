@@ -5,6 +5,7 @@ import { migrate, type Db } from '@/lib/db';
 import { MIGRATIONS } from '@/lib/db/schema';
 import { CLIENT_LINK, clientEmailState, retryPendingEmails } from '@/lib/email/send';
 import { handleBillingEvent } from '@/lib/billing/webhook';
+import { resolveSubscription } from '@/lib/billing/operator';
 import { listAudit } from '@/lib/audit';
 import { refreshEntitlement } from '@/lib/billing/entitlement';
 import { getWorkspace, signup } from '@/lib/services/auth';
@@ -94,7 +95,7 @@ function releasedV1(extraDdl = '', duplicates = true): Db {
   return db;
 }
 
-const LEDGER_COLUMNS = ['id', 'workspace_id', 'state', 'event_at', 'period_end', 'created_at', 'plan', 'paid_through', 'lookup_seq', 'checked_at', 'unresolved', 'pending_plan', 'pending_since', 'disputed_workspace_id', 'owner_confirmed_at'];
+const LEDGER_COLUMNS = ['id', 'workspace_id', 'state', 'event_at', 'period_end', 'created_at', 'plan', 'paid_through', 'lookup_seq', 'checked_at', 'unresolved', 'pending_plan', 'pending_since', 'disputed_workspace_id', 'owner_confirmed_at', 'closed_at'];
 const columns = (db: Db, table: string) => (db.pragma(`table_info(${table})`) as { name: string }[]).map((c) => c.name);
 type Mail = { id: number; workspace_id: string; template: string; status: string; error: string | null; body: string; quote_id: string | null; recipient_gen: number | null };
 const outbox = (db: Db) => db.prepare('SELECT id, workspace_id, template, status, error, body, quote_id, recipient_gen FROM email_outbox ORDER BY id').all() as Mail[];
@@ -194,7 +195,15 @@ describe('upgrading a database created by the first release', () => {
       Response.json({ id: 'sub_dup', status: 'active', product: { id: 'prod_biz' }, current_period_end_date: new Date(NOW + 30 * DAY).toISOString(), metadata: { workspace_id: 'ws_a' } }),
     ) as unknown as typeof fetch;
     const event = { id: 'evt_1', eventType: 'subscription.paid', object: { id: 'sub_dup', object: 'subscription', metadata: { workspace_id: 'ws_a' } } };
+    // Creem's record names the workspace that lost it: the plan stays where the upgrade put it, without more
+    // time, until support has confirmed that (README, "When a payment stays unsettled").
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(await handleBillingEvent(db, event, env, creem, NOW)).toBe('plan_granted');
+    expect(error.mock.calls.filter((c) => String(c[0]).includes('attributed to more than one workspace'))).toHaveLength(1);
+    expect(plans(db).ws_b).toMatchObject({ plan: 'business', plan_status: 'active', plan_expires_at: T0 + 1000 + 38 * DAY, billing_subscription_id: 'sub_dup' });
+    expect(plans(db).ws_a).toMatchObject({ plan: 'free', billing_subscription_id: null });
+    resolveSubscription(db, 'sub_dup', { kind: 'owner', workspaceId: 'ws_b' }, 'kept by the upgrade', NOW);
+    expect(await handleBillingEvent(db, { ...event, id: 'evt_2' }, env, creem, NOW)).toBe('plan_granted');
     expect(plans(db).ws_b).toMatchObject({ plan: 'business', plan_status: 'active', plan_expires_at: NOW + 37 * DAY, billing_subscription_id: 'sub_dup' });
     expect(plans(db).ws_a).toMatchObject({ plan: 'free', billing_subscription_id: null });
   });
