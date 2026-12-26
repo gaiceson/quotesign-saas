@@ -43,6 +43,8 @@ export interface SubscriptionRow {
   owner_confirmed_at: number | null;
   /** When an operator closed it as over; the daily job then leaves it alone until Creem is heard from about it. */
   closed_at: number | null;
+  /** 1 after an operator confirmed the owner, until Creem has been asked successfully what the subscription is now. */
+  needs_recheck: number;
 }
 
 const RANK: Record<PaidTier, number> = { pro: 1, business: 2 };

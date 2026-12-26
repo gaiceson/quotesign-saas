@@ -471,4 +471,10 @@ export const MIGRATIONS: Migration[] = [
       );
     `);
   },
+
+  // 9 ── billing: a subscription to ask Creem about again after an operator's decision; what an open checkout was opened for
+  (db) => {
+    addColumn(db, 'billing_subscriptions', 'needs_recheck', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn(db, 'billing_checkouts', 'product', 'TEXT');
+  },
 ];

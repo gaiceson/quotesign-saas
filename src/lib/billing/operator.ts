@@ -56,7 +56,8 @@ export function openBillingItems(db: Db, now: number = Date.now()): OpenBillingI
     .prepare(
       `SELECT id FROM billing_subscriptions
         WHERE (state <> 'canceled' AND (unresolved IS NOT NULL OR workspace_id IS NULL))
-           OR (paid_through > @now AND (disputed_workspace_id IS NOT NULL OR (workspace_id IS NULL AND closed_at IS NULL)))
+           OR needs_recheck = 1
+           OR (MAX(COALESCE(paid_through, 0), COALESCE(period_end, 0)) > @now AND (disputed_workspace_id IS NOT NULL OR (workspace_id IS NULL AND closed_at IS NULL)))
        UNION
        SELECT subscription_id FROM billing_events WHERE outcome = 'pending' AND subscription_id IS NOT NULL
        ORDER BY 1`,
@@ -83,7 +84,14 @@ export function openBillingItems(db: Db, now: number = Date.now()): OpenBillingI
  * in Creem (`over`) until the rest fits.
  */
 export function crowdedWorkspaces(db: Db, now: number = Date.now()): { workspaceId: string; subscriptions: { id: string; state: string | null }[] }[] {
-  const owners = db.prepare('SELECT DISTINCT workspace_id AS id FROM billing_subscriptions WHERE workspace_id IS NOT NULL ORDER BY 1').all() as { id: string }[];
+  const owners = db
+    .prepare(
+      `SELECT workspace_id AS id FROM billing_subscriptions WHERE workspace_id IS NOT NULL
+       UNION SELECT workspace_id FROM billing_events WHERE outcome = 'pending' AND workspace_id IS NOT NULL
+       UNION SELECT workspace_hint FROM billing_events WHERE outcome = 'pending' AND workspace_hint IS NOT NULL
+       ORDER BY 1`,
+    )
+    .all() as { id: string }[];
   return owners
     .map(({ id }) => ({ workspaceId: id, subscriptions: subscriptionsToCheck(db, id, now).map((sub) => ({ id: sub, state: getSubscription(db, sub)?.state ?? null })) }))
     .filter((w) => w.subscriptions.length > RECONCILE_LIMIT);
@@ -139,6 +147,8 @@ export function resolveSubscription(db: Db, subscriptionId: string, resolution: 
                   paid_through = CASE WHEN paid_through IS NULL OR period_end IS NULL THEN paid_through ELSE MIN(paid_through, period_end) END
             WHERE id = ?`,
         ).run(seq, now, subscriptionId);
+        // Nothing on record yet but the notices: a mark is left, so that an answer from Creem that is already on its way does not open it after all.
+        if (!known) db.prepare(`INSERT INTO billing_subscriptions (id, state, event_at, created_at, lookup_seq, closed_at) VALUES (?, 'canceled', ?, ?, ?, ?)`).run(subscriptionId, now, now, seq, now);
         const closedEvents = db.prepare(`UPDATE billing_events SET outcome = 'dismissed' WHERE subscription_id = ? AND outcome = 'pending'`).run(subscriptionId).changes;
         if (known?.workspace_id) refreshEntitlement(db, known.workspace_id, now, 'QuoteSign');
         for (const id of implicated) note(id, `subscription ${subscriptionId}: closed by support as over; it gives nothing beyond the time already paid for`);
@@ -150,14 +160,14 @@ export function resolveSubscription(db: Db, subscriptionId: string, resolution: 
       const previous = known?.workspace_id ?? null;
       if (!known) {
         // Not heard of from Creem yet: kept as a subscription of this workspace that gives nothing, until Creem says what it is.
-        db.prepare(`INSERT INTO billing_subscriptions (id, workspace_id, state, event_at, created_at, owner_confirmed_at, lookup_seq) VALUES (?, ?, 'expired', ?, ?, ?, ?)`).run(subscriptionId, target, now, now, now, seq);
+        db.prepare(`INSERT INTO billing_subscriptions (id, workspace_id, state, event_at, created_at, owner_confirmed_at, lookup_seq, needs_recheck) VALUES (?, ?, 'expired', ?, ?, ?, ?, 1)`).run(subscriptionId, target, now, now, now, seq);
       } else {
         const renewingBefore = renewingSubscriptions(db, target, now);
-        // `checked_at` is cleared so that the daily job asks Creem what the subscription is now: while it
-        // was in dispute, no more than it gave before was recorded.
+        // Creem is to be asked what the subscription is now — while it was in dispute, no more than it gave
+        // before was recorded — and until that has succeeded, nothing is sold to its workspace.
         db.prepare(
           `UPDATE billing_subscriptions
-              SET workspace_id = ?, owner_confirmed_at = ?, disputed_workspace_id = NULL, lookup_seq = ?, checked_at = NULL, closed_at = NULL,
+              SET workspace_id = ?, owner_confirmed_at = ?, disputed_workspace_id = NULL, lookup_seq = ?, checked_at = NULL, closed_at = NULL, needs_recheck = 1,
                   unresolved = CASE WHEN unresolved = 'owner' THEN NULL ELSE unresolved END
             WHERE id = ?`,
         ).run(target, now, seq, subscriptionId);
