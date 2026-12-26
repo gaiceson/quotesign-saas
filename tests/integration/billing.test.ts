@@ -3,984 +3,846 @@ import { POST } from '@/app/api/webhooks/billing/route';
 import { setDbForTests, type Db } from '@/lib/db';
 import { listAudit } from '@/lib/audit';
 import { signCreemPayload } from '@/lib/billing/creem';
-import { ASSUMED_PERIOD_MS, cancelSupersededSubscriptions, hasLiveSubscription, isCreemEvent, processBillingEvent, RENEWAL_GRACE_MS, startPlanChange, type CreemEvent } from '@/lib/billing/webhook';
+import { duplicateSubscriptions } from '@/lib/billing/entitlement';
+import { handleBillingEvent, hasLiveSubscription, isCreemEvent, RENEWAL_GRACE_MS, runBillingMaintenance, startPlanChange, type CreemEvent } from '@/lib/billing/webhook';
 import { effectivePlan, limitsFor } from '@/lib/plans';
-import { count, expectCode, makeTenant, reload, testDb, type Tenant } from '../helpers';
+import { getWorkspace } from '@/lib/services/auth';
+import type { WorkspaceRow } from '@/lib/types';
+import { count, expectCode, makeTenant, testDb, type Tenant } from '../helpers';
 
-const ENV = { CREEM_PRODUCT_PRO: 'prod_pro', CREEM_PRODUCT_BUSINESS: 'prod_biz' };
 const NOW = Date.UTC(2026, 11, 25, 12);
 const DAY = 86_400_000;
+const GRACE = RENEWAL_GRACE_MS;
+/** The period end Creem states unless a test says otherwise. */
+const END = NOW + 30 * DAY;
+const API_ENV = {
+  APP_URL: 'https://quotesign.test',
+  BILLING_PROVIDER: 'creem',
+  CREEM_API_KEY: 'creem_live_key',
+  CREEM_WEBHOOK_SECRET: 'integration-test-webhook-secret',
+  CREEM_PRODUCT_PRO: 'prod_pro',
+  CREEM_PRODUCT_BUSINESS: 'prod_biz',
+};
+
+/** What Creem's API says about a subscription. `null` leaves a field out; a number is an HTTP error status. */
+type Remote = { status: string; product?: string; periodEnd?: number | null; workspace?: string | null; customer?: string | null } | number;
 
 let db: Db;
 let t: Tenant;
 let n = 0;
-beforeEach(async () => {
-  db = testDb();
-  t = await makeTenant(db);
-});
+/** Creem's own records, by subscription id. Ids that are not listed are unknown to Creem (404). */
+let creem: Record<string, Remote>;
+/** Whether Creem's record shows the new product right after an upgrade call. */
+let upgradeShows: boolean;
+let upgradeStatus: number;
+let api: ReturnType<typeof creemApi>;
 
-const ws = () => reload(db, t).workspace;
-
-function checkout(product = 'prod_pro', patch: Partial<CreemEvent> = {}, workspaceId = t.workspace.id): CreemEvent {
-  n += 1;
-  return {
-    id: `evt_checkout_${n}`,
-    eventType: 'checkout.completed',
-    created_at: NOW,
-    object: {
-      id: 'ch_1',
-      object: 'checkout',
-      status: 'completed',
-      product: { id: product, object: 'product' },
-      customer: { id: 'cust_1', object: 'customer', email: 'owner@example.com' },
-      subscription: { id: 'sub_1', object: 'subscription', product, metadata: { workspace_id: workspaceId, plan_tier: 'pro' } },
-      metadata: { workspace_id: workspaceId, plan_tier: 'pro' },
-    },
-    ...patch,
-  };
-}
-
-/** `periodEnd: null` leaves the period out, as some Creem events do. */
-function subscription(eventType: string, o: { product?: string; sub?: string; status?: string; at?: number; periodEnd?: number | null; metadata?: Record<string, string> | null } = {}): CreemEvent {
-  n += 1;
-  return {
-    id: `evt_sub_${n}`,
-    eventType,
-    created_at: o.at ?? NOW + 1000,
-    object: {
-      id: o.sub ?? 'sub_1',
-      object: 'subscription',
-      status: o.status ?? 'active',
-      product: { id: o.product ?? 'prod_pro', object: 'product' },
-      customer: { id: 'cust_1', object: 'customer' },
-      ...(o.periodEnd === null ? {} : { current_period_end_date: new Date(o.periodEnd ?? NOW + 30 * DAY).toISOString() }),
-      ...(o.metadata === null ? {} : { metadata: o.metadata ?? { workspace_id: t.workspace.id } }),
-    },
-  };
-}
-
-const run = (event: CreemEvent, now = NOW) => processBillingEvent(db, event, ENV, now);
-/** One paid month that states no period end, plus the grace window. */
-const ASSUMED = ASSUMED_PERIOD_MS + RENEWAL_GRACE_MS;
-const ledger = (id = 'sub_1') => db.prepare('SELECT workspace_id, state, event_at, period_end, cancel_requested_at FROM billing_subscriptions WHERE id = ?').get(id) as
-  | { workspace_id: string | null; state: string; event_at: number; period_end: number | null; cancel_requested_at: number | null }
-  | undefined;
-const API_ENV = { ...ENV, BILLING_PROVIDER: 'creem', CREEM_API_KEY: 'creem_live_key', CREEM_WEBHOOK_SECRET: 'integration-test-webhook-secret' };
-type Remote = string | number | { status: string; product?: string; periodEnd?: number };
-/**
- * Creem's subscription API: looks up `subs` (a status, an HTTP error status, or details; unknown ids are 404)
- * and answers cancellations with `cancel`.
- */
-function creemApi(subs: Record<string, Remote>, cancel: number | ((id: string) => number) = 200) {
+function creemApi() {
   return vi.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
     const lookup = /\/v1\/subscriptions\?subscription_id=([^&]+)$/.exec(url);
-    if (lookup) {
-      const remote = subs[decodeURIComponent(lookup[1]!)] ?? 404;
-      if (typeof remote === 'number') return new Response('no', { status: remote });
-      const r = typeof remote === 'string' ? { status: remote } : remote;
+    if (lookup && method === 'GET') {
+      const id = decodeURIComponent(lookup[1]!);
+      const r = creem[id] ?? 404;
+      if (typeof r === 'number') return new Response('no', { status: r });
       return Response.json({
-        id: lookup[1],
+        id,
         object: 'subscription',
         status: r.status,
-        product: { id: r.product ?? 'prod_pro' },
-        ...('periodEnd' in r && r.periodEnd ? { current_period_end_date: new Date(r.periodEnd).toISOString() } : {}),
+        product: { id: r.product ?? 'prod_pro', object: 'product' },
+        ...(r.customer === null ? {} : { customer: { id: r.customer ?? 'cust_1', object: 'customer' } }),
+        ...(r.periodEnd === null ? {} : { current_period_end_date: new Date(r.periodEnd ?? END).toISOString() }),
+        ...(r.workspace === null ? {} : { metadata: { workspace_id: r.workspace ?? t.workspace.id, plan_tier: 'pro' } }),
       });
     }
-    const cancelled = /\/v1\/subscriptions\/([^/]+)\/cancel$/.exec(url);
-    if (cancelled && init?.method === 'POST') {
-      const status = typeof cancel === 'number' ? cancel : cancel(cancelled[1]!);
-      return status === 200 ? Response.json({ id: cancelled[1], status: 'canceled' }) : new Response('no', { status });
+    const upgrade = /\/v1\/subscriptions\/([^/]+)\/upgrade$/.exec(url);
+    if (upgrade && method === 'POST') {
+      if (upgradeStatus !== 200) return new Response('no', { status: upgradeStatus });
+      const product = (JSON.parse(init!.body as string) as { product_id: string }).product_id;
+      const r = creem[upgrade[1]!];
+      if (upgradeShows && typeof r === 'object') r.product = product;
+      return Response.json({ id: upgrade[1], object: 'subscription', status: 'active', product: { id: product } });
     }
+    if (url.endsWith('/v1/checkouts') && method === 'POST') return Response.json({ checkout_url: 'https://checkout.creem.io/ch_9' });
     return new Response('unexpected request', { status: 500 });
   });
 }
-const calls = (api: ReturnType<typeof creemApi>) => api.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? 'GET'} ${(c[0] as string).replace('https://api.creem.io', '')}`);
-const sweep = (api: ReturnType<typeof creemApi>, now = NOW + 5000) => cancelSupersededSubscriptions(db, API_ENV, api as unknown as typeof fetch, now);
 
-/** A second checkout: a new subscription `sub` for `product`, paid at `at`. */
-function secondCheckout(product = 'prod_biz', at = NOW + 1000, sub = 'sub_2', workspaceId = t.workspace.id): CreemEvent {
-  const event = checkout(product, { created_at: at }, workspaceId);
-  (event.object!.subscription as { id: string }).id = sub;
-  return event;
+beforeEach(async () => {
+  db = testDb();
+  t = await makeTenant(db);
+  creem = {};
+  upgradeShows = true;
+  upgradeStatus = 200;
+  api = creemApi();
+});
+afterEach(() => void vi.restoreAllMocks());
+
+/** The stored row, without the plan hand-over that loading a workspace through the application can do. */
+const wsOf = (id: string) => db.prepare('SELECT * FROM workspaces WHERE id = ?').get(id) as WorkspaceRow;
+const ws = () => wsOf(t.workspace.id);
+const calls = () => api.mock.calls.map((c) => `${(c[1] as RequestInit | undefined)?.method ?? 'GET'} ${(c[0] as string).replace('https://api.creem.io', '')}`);
+const lookups = (...ids: string[]) => ids.map((id) => `GET /v1/subscriptions?subscription_id=${id}`);
+type Ledger = { workspace_id: string | null; state: string; plan: string | null; event_at: number; period_end: number | null; paid_through: number | null };
+const ledger = (id = 'sub_1') => db.prepare('SELECT workspace_id, state, plan, event_at, period_end, paid_through FROM billing_subscriptions WHERE id = ?').get(id) as Ledger | undefined;
+const audit = () => listAudit(db, t.workspace.id).filter((a) => a.action === 'billing.plan_changed');
+const quiet = () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+};
+
+/**
+ * A webhook. What it says about the subscription's status, product or period is deliberately
+ * unrelated to what `creem` holds: only Creem's API counts. `workspace: null` / `customer: null`
+ * leave the event without that hint.
+ */
+function event(eventType = 'subscription.paid', o: { sub?: string | null; workspace?: string | null; customer?: string | null; product?: string } = {}): CreemEvent {
+  n += 1;
+  const sub = o.sub === undefined ? 'sub_1' : o.sub;
+  const metadata = o.workspace === null ? {} : { metadata: { workspace_id: o.workspace ?? t.workspace.id, plan_tier: 'business' } };
+  const customer = o.customer === null ? {} : { customer: { id: o.customer ?? 'cust_1', object: 'customer', email: 'owner@example.com' } };
+  const product = { id: o.product ?? 'prod_from_event', object: 'product' };
+  if (eventType === 'checkout.completed') {
+    return { id: `evt_${n}`, eventType, created_at: 1, object: { id: `ch_${n}`, object: 'checkout', status: 'completed', product, ...customer, ...(sub ? { subscription: { id: sub, object: 'subscription' } } : {}), ...metadata } };
+  }
+  return { id: `evt_${n}`, eventType, created_at: 1, object: { id: sub, object: 'subscription', status: 'canceled', product, current_period_end_date: '2001-01-01T00:00:00.000Z', ...customer, ...metadata } };
+}
+const deliver = (e: CreemEvent, now = NOW) => handleBillingEvent(db, e, API_ENV, api as unknown as typeof fetch, now);
+/** Creem starts a subscription and tells QuoteSign about the checkout. */
+function sell(sub = 'sub_1', product = 'prod_pro', now = NOW, remote: Partial<Exclude<Remote, number>> = {}) {
+  creem[sub] = { status: 'active', product, ...remote };
+  return deliver(event('checkout.completed', { sub }), now);
+}
+/** Creem's record changes and a webhook about it arrives. */
+function change(sub: string, patch: Partial<Exclude<Remote, number>>, now = NOW + 1000, type = 'subscription.update') {
+  creem[sub] = { ...(creem[sub] as Exclude<Remote, number>), ...patch };
+  return deliver(event(type, { sub, workspace: null }), now);
 }
 
-describe('plan promotion', () => {
-  it('checkout.completed for CREEM_PRODUCT_PRO upgrades the workspace to Pro', () => {
-    expect(run(checkout('prod_pro'))).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: NOW + ASSUMED, billing_customer_id: 'cust_1', billing_subscription_id: 'sub_1' });
-    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id, state: 'active', event_at: NOW });
+describe('the plan is what Creem says the subscription is', () => {
+  it('a checkout for the Pro product puts the workspace on Pro, through the paid period plus a grace window', async () => {
+    expect(await sell()).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE, billing_customer_id: 'cust_1', billing_subscription_id: 'sub_1' });
+    expect(ledger()).toEqual({ workspace_id: t.workspace.id, state: 'active', plan: 'pro', event_at: NOW, period_end: END, paid_through: END + GRACE });
+    expect(audit()[0]).toMatchObject({ actor_type: 'system', actor_label: 'Creem', detail: 'free → pro (subscription sub_1: active)' });
+    expect(calls()).toEqual(lookups('sub_1'));
     expect(limitsFor(ws(), NOW).activeQuotes).toBe(50);
-    expect(listAudit(db, t.workspace.id)[0]).toMatchObject({ action: 'billing.plan_changed', actor_type: 'system', detail: 'free → pro (checkout.completed)' });
+    expect(hasLiveSubscription(ws(), NOW)).toBe(true);
   });
 
-  it('CREEM_PRODUCT_BUSINESS upgrades to Business', () => {
-    expect(run(checkout('prod_biz'))).toBe('plan_granted');
-    expect(ws().plan).toBe('business');
-    expect(limitsFor(ws(), NOW)).toMatchObject({ addons: true, auditExport: true });
+  it('the Business product gives Business', async () => {
+    expect(await sell('sub_1', 'prod_biz')).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active' });
+    expect(limitsFor(ws(), NOW).addons).toBe(true);
   });
 
-  it.each(['subscription.active', 'subscription.paid', 'subscription.trialing'])('%s also grants the plan', (type) => {
-    expect(run(subscription(type))).toBe('plan_granted');
-    expect(ws().plan).toBe('pro');
+  it.each(['subscription.active', 'subscription.paid', 'subscription.trialing', 'subscription.update', 'subscription.expired', 'subscription.canceled', 'subscription.something_new'])(
+    'any event about the subscription (%s) leads to the same result, taken from Creem',
+    async (type) => {
+      creem.sub_1 = { status: 'active' };
+      expect(await deliver(event(type))).toBe('plan_granted');
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE });
+    },
+  );
+
+  it('takes nothing but the ids from the event itself', async () => {
+    // The event claims Business, cancelled, long over. Creem says: Pro, active.
+    creem.sub_1 = { status: 'active', product: 'prod_pro' };
+    expect(await deliver(event('subscription.canceled', { product: 'prod_biz' }))).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE });
   });
 
-  it('decides by product id, never by the plan_tier metadata', () => {
-    const event = checkout('prod_pro');
-    (event.object!.metadata as Record<string, string>).plan_tier = 'business';
-    run(event);
-    expect(ws().plan).toBe('pro');
+  it('ignores a subscription for a product that is not QuoteSign’s, even of a known customer', async () => {
+    quiet();
+    await sell();
+    // The same Creem account sells something else to the same customer.
+    creem.sub_other = { status: 'active', product: 'prod_another_app', workspace: null, customer: 'cust_1' };
+    expect(await deliver(event('checkout.completed', { sub: 'sub_other', workspace: null }))).toBe('ignored_unknown_product');
+    expect(await deliver(event('subscription.canceled', { sub: 'sub_other', workspace: null }))).toBe('ignored_unknown_product');
+    expect(ledger('sub_other')).toBeUndefined();
+    expect(count(db, 'billing_subscriptions')).toBe(1);
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
+    expect(duplicateSubscriptions(db, ws(), NOW)).toEqual([]);
   });
 
-  it('ignores unknown products without changing the plan', () => {
-    expect(run(checkout('prod_someone_else'))).toBe('ignored_unknown_product');
+  it('records an event that is about no subscription without asking Creem anything', async () => {
+    expect(await deliver(event('checkout.completed', { sub: null }))).toBe('recorded');
+    expect(await deliver({ id: 'evt_refund', eventType: 'refund.created', object: { id: 'ref_1', object: 'refund' } })).toBe('recorded');
+    expect(await deliver({ id: 'evt_bare', eventType: 'ping' })).toBe('recorded');
+    expect(api).not.toHaveBeenCalled();
+    expect(count(db, 'billing_events', `outcome = 'recorded'`)).toBe(3);
     expect(ws().plan).toBe('free');
   });
 
-  it('ignores events that cannot be attributed to a workspace', () => {
-    expect(run(checkout('prod_pro', {}, 'ws_does_not_exist'))).toBe('ignored_unknown_workspace');
-    expect(count(db, 'workspaces', `plan != 'free'`)).toBe(0);
-    expect(count(db, 'billing_events')).toBe(1);
-  });
-
-  it('finds the workspace by subscription id when a later event carries no metadata', () => {
-    run(checkout('prod_pro'));
-    expect(run(subscription('subscription.paid', { product: 'prod_biz', metadata: null }))).toBe('plan_granted');
-    expect(ws().plan).toBe('business');
-  });
-
-  it('upgrades only the workspace named in the metadata', async () => {
-    const other = await makeTenant(db);
-    run(checkout('prod_biz'));
-    expect(reload(db, other).workspace.plan).toBe('free');
-  });
-
-  it('subscription.update syncs an active subscription but ignores inactive ones', () => {
-    run(checkout('prod_pro'));
-    expect(run(subscription('subscription.update', { product: 'prod_biz', status: 'active' }))).toBe('plan_granted');
-    expect(ws().plan).toBe('business');
-    expect(run(subscription('subscription.update', { product: 'prod_pro', status: 'canceled', at: NOW + 5000 }))).toBe('ignored_inactive_status');
-    expect(ws().plan).toBe('business');
+  it('concludes nothing from a subscription Creem’s API does not know', async () => {
+    await sell();
+    delete creem.sub_1;
+    const e = event();
+    expect(await deliver(e)).toBe('ignored_unknown_subscription');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active' });
+    expect(ledger()).toMatchObject({ state: 'active' });
+    // Sent again once Creem knows it, the same event is processed.
+    creem.sub_1 = { status: 'canceled', periodEnd: NOW - DAY };
+    expect(await deliver(e, NOW + 1000)).toBe('plan_revoked');
   });
 });
 
 describe('paid-through date', () => {
-  it('keeps a paid plan only through the confirmed period plus a grace window', () => {
-    run(checkout('prod_pro'));
-    const periodEnd = NOW + 30 * DAY;
-    run(subscription('subscription.paid', { periodEnd }));
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: periodEnd + RENEWAL_GRACE_MS });
-    // The final cancellation / expiry webhook never arrives: the plan still ends by itself.
-    expect(effectivePlan(ws(), periodEnd + RENEWAL_GRACE_MS - 1)).toBe('pro');
-    expect(effectivePlan(ws(), periodEnd + RENEWAL_GRACE_MS)).toBe('free');
+  it('ends the plan by itself when nothing more is heard', async () => {
+    await sell();
+    expect(effectivePlan(ws(), END + GRACE - 1)).toBe('pro');
+    expect(effectivePlan(ws(), END + GRACE)).toBe('free');
+    expect(hasLiveSubscription(ws(), END + GRACE)).toBe(false);
   });
 
-  it('moves the date forward with every renewal', () => {
-    run(checkout('prod_pro'));
-    run(subscription('subscription.paid', { periodEnd: NOW + 30 * DAY }));
-    run(subscription('subscription.paid', { periodEnd: NOW + 60 * DAY, at: NOW + 30 * DAY }), NOW + 30 * DAY);
-    expect(ws().plan_expires_at).toBe(NOW + 60 * DAY + RENEWAL_GRACE_MS);
-    expect(effectivePlan(ws(), NOW + 50 * DAY)).toBe('pro');
+  it('moves forward with every renewal', async () => {
+    await sell();
+    expect(await change('sub_1', { periodEnd: END + 30 * DAY }, NOW + 30 * DAY, 'subscription.paid')).toBe('plan_granted');
+    expect(ws().plan_expires_at).toBe(END + 30 * DAY + GRACE);
+    expect(ledger()).toMatchObject({ period_end: END + 30 * DAY, event_at: NOW + 30 * DAY });
+    // A renewal changes nothing worth an audit entry.
+    expect(audit()).toHaveLength(1);
   });
 
-  it('never grants a paid plan without an end date', () => {
-    // A payment that states no period counts as one billing month.
-    run(checkout('prod_pro'));
-    expect(ws().plan_expires_at).toBe(NOW + ASSUMED);
-    expect(effectivePlan(ws(), NOW + ASSUMED - 1)).toBe('pro');
-    expect(effectivePlan(ws(), NOW + ASSUMED)).toBe('free');
-    for (const type of ['subscription.active', 'subscription.paid', 'subscription.trialing', 'subscription.update']) {
-      db.prepare(`UPDATE workspaces SET plan = 'free', plan_status = 'none', plan_expires_at = NULL WHERE id = ?`).run(t.workspace.id);
-      expect(run(subscription(type, { periodEnd: null, at: NOW + 10 * DAY }), NOW + 10 * DAY)).toBe('plan_granted');
-      expect(ws()).toMatchObject({ plan: 'pro', plan_expires_at: NOW + 10 * DAY + ASSUMED });
+  it('never grants a plan without an end date', async () => {
+    expect(await sell('sub_1', 'prod_pro', NOW, { periodEnd: null })).toBe('recorded');
+    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'expired', plan_expires_at: null, billing_subscription_id: 'sub_1' });
+    expect(ledger()).toMatchObject({ state: 'active', plan: 'pro', paid_through: null });
+    expect(count(db, 'workspaces', `plan <> 'free' AND plan_expires_at IS NULL`)).toBe(0);
+  });
+
+  it('keeps the plan while Creem retries an overdue payment, for the grace window and no longer', async () => {
+    await sell();
+    // The period ran out three days ago; Creem still shows the subscription as active, or as past due.
+    for (const status of ['active', 'past_due']) {
+      expect(await change('sub_1', { status }, END + 3 * DAY)).toBe('plan_granted');
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE });
     }
-    expect(count(db, 'workspaces', `plan != 'free' AND plan_expires_at IS NULL`)).toBe(0);
+    // Asked again after the window: asking does not extend anything.
+    expect(await change('sub_1', { status: 'past_due' }, END + GRACE + DAY)).toBe('recorded');
+    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'expired', plan_expires_at: null });
+    expect(ledger()).toMatchObject({ state: 'active', paid_through: END + GRACE });
+    // The retried payment goes through.
+    expect(await change('sub_1', { status: 'active', periodEnd: END + 30 * DAY }, END + GRACE + 2 * DAY, 'subscription.paid')).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + 30 * DAY + GRACE });
   });
 
-  it('grants nothing for a period that is already over', () => {
-    expect(run(subscription('subscription.paid', { periodEnd: NOW - RENEWAL_GRACE_MS }))).toBe('ignored_period_ended');
-    expect(ws()).toMatchObject({ plan: 'free', plan_expires_at: null, billing_subscription_id: null });
-    // Within the grace window it still counts.
-    expect(run(subscription('subscription.paid', { periodEnd: NOW - RENEWAL_GRACE_MS + 1, at: NOW + 2000 }))).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_expires_at: NOW + 1 });
+  it('a scheduled cancellation ends exactly with the paid period, and can be withdrawn', async () => {
+    await sell();
+    expect(await change('sub_1', { status: 'scheduled_cancel' })).toBe('cancel_scheduled');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceling', plan_expires_at: END });
+    expect(audit()[0]!.detail).toBe('pro (subscription sub_1: canceling; access until 2027-01-24)');
+    expect(hasLiveSubscription(ws(), NOW)).toBe(true);
+    expect(effectivePlan(ws(), END)).toBe('free');
+    expect(await change('sub_1', { status: 'active' }, NOW + 2000)).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE });
   });
 
-  it('does not let an old renewal notice shorten or end a running plan', () => {
-    run(checkout('prod_pro'));
-    run(subscription('subscription.paid', { periodEnd: NOW + 30 * DAY }));
-    expect(run(subscription('subscription.paid', { periodEnd: NOW - 30 * DAY, at: NOW + 5000 }))).toBe('ignored_period_ended');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: NOW + 30 * DAY + RENEWAL_GRACE_MS });
+  it('keeps paid access until the period end when cancelled mid-period', async () => {
+    await sell('sub_1', 'prod_biz');
+    expect(await change('sub_1', { status: 'canceled' }, NOW + 1000, 'subscription.canceled')).toBe('access_until_period_end');
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'canceled', plan_expires_at: END });
+    expect(audit()[0]!.detail).toBe('business (subscription sub_1: canceled; access until 2027-01-24)');
+    expect(hasLiveSubscription(ws(), NOW)).toBe(false);
+    expect(effectivePlan(ws(), END - 1)).toBe('business');
+    expect(effectivePlan(ws(), END)).toBe('free');
   });
 
-  it('does not let an old notice that is sent again shorten a period a later renewal confirmed', () => {
-    run(checkout('prod_pro'));
-    run(subscription('subscription.paid', { periodEnd: NOW + 30 * DAY }));
-    run(subscription('subscription.paid', { periodEnd: NOW + 60 * DAY, at: NOW + 30 * DAY }), NOW + 30 * DAY);
-    // Resent from the Creem dashboard: new event id, new timestamp, the period it had back then.
-    expect(run(subscription('subscription.paid', { periodEnd: NOW + 30 * DAY, at: NOW + 31 * DAY }), NOW + 31 * DAY)).toBe('plan_granted');
-    expect(run(subscription('subscription.active', { periodEnd: null, at: NOW + 32 * DAY }), NOW + 32 * DAY)).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_expires_at: NOW + 60 * DAY + RENEWAL_GRACE_MS });
-    expect(ledger()).toMatchObject({ state: 'active', period_end: NOW + 60 * DAY });
-    // A date that was only assumed gives way to the first one Creem states, even if that is earlier.
-    const other = secondCheckout('prod_pro', NOW, 'sub_7', 'ws_assumed');
-    db.prepare(`INSERT INTO workspaces (id, name, created_at) VALUES ('ws_assumed', 'Assumed', ?)`).run(NOW);
-    run(other);
-    run(subscription('subscription.paid', { sub: 'sub_7', periodEnd: NOW + 28 * DAY, at: NOW + 1000, metadata: null }));
-    expect(db.prepare(`SELECT plan_expires_at FROM workspaces WHERE id = 'ws_assumed'`).get()).toEqual({ plan_expires_at: NOW + 28 * DAY + RENEWAL_GRACE_MS });
+  it.each<[string, Partial<Exclude<Remote, number>>, string]>([
+    ['cancelled with its period over', { status: 'canceled', periodEnd: NOW - DAY }, 'canceled'],
+    ['cancelled without a period', { status: 'canceled', periodEnd: null }, 'canceled'],
+    ['paused', { status: 'paused' }, 'paused'],
+    ['in a state QuoteSign does not know', { status: 'unpaid' }, 'expired'],
+  ])('ends the plan at once when the subscription is %s', async (_label, patch, status) => {
+    await sell();
+    expect(await change('sub_1', patch)).toBe('plan_revoked');
+    expect(ws()).toMatchObject({ plan: 'free', plan_status: status, plan_expires_at: null, billing_subscription_id: 'sub_1' });
+    expect(audit()[0]!.detail).toBe(`pro → free (subscription sub_1: ${status})`);
+    expect(limitsFor(ws(), NOW).activeQuotes).toBe(3);
   });
 
-  it('grants nothing when a payment event is finally processed after its month has passed', () => {
-    // The product id was misconfigured when the customer paid; the operator resends the event a quarter later.
-    const paid = checkout('prod_new_pro');
-    expect(run(paid)).toBe('ignored_unknown_product');
-    const later = NOW + 90 * DAY;
-    expect(processBillingEvent(db, paid, { ...ENV, CREEM_PRODUCT_PRO: 'prod_new_pro' }, later)).toBe('ignored_period_ended');
-    expect(ws()).toMatchObject({ plan: 'free', plan_expires_at: null });
-  });
-
-  it('keeps the confirmed date when a later status event states no period', () => {
-    run(checkout('prod_pro'));
-    run(subscription('subscription.paid', { periodEnd: NOW + 30 * DAY }));
-    const confirmed = NOW + 30 * DAY + RENEWAL_GRACE_MS;
-    expect(run(subscription('subscription.active', { periodEnd: null, at: NOW + 2000 }))).toBe('plan_granted');
-    expect(run(subscription('subscription.update', { periodEnd: null, product: 'prod_biz', at: NOW + 3000 }))).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'business', plan_expires_at: confirmed });
-    // A payment is different: it buys a month from when it was made.
-    expect(run(subscription('subscription.paid', { periodEnd: null, product: 'prod_biz', at: NOW + 20 * DAY }), NOW + 20 * DAY)).toBe('plan_granted');
-    expect(ws().plan_expires_at).toBe(NOW + 20 * DAY + ASSUMED);
-  });
-
-  it('reads the period from the last transaction when the subscription itself states none', () => {
-    const event = subscription('subscription.paid', { periodEnd: null });
-    event.object!.last_transaction = { id: 'tran_1', period_end: NOW + 28 * DAY };
-    expect(run(event)).toBe('plan_granted');
-    expect(ws().plan_expires_at).toBe(NOW + 28 * DAY + RENEWAL_GRACE_MS);
-    const viaCheckout = secondCheckout('prod_biz', NOW + 2000, 'sub_1');
-    (viaCheckout.object!.subscription as Record<string, unknown>).current_period_end_date = new Date(NOW + 29 * DAY).toISOString();
-    expect(run(viaCheckout)).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'business', plan_expires_at: NOW + 29 * DAY + RENEWAL_GRACE_MS });
-  });
-
-  it('remembers the period end of a scheduled cancellation', () => {
-    run(checkout('prod_pro'));
-    const periodEnd = NOW + 12 * DAY;
-    expect(run(subscription('subscription.scheduled_cancel', { periodEnd, at: NOW + 2000 }))).toBe('cancel_scheduled');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceling', plan_expires_at: periodEnd });
-    // Access ends on that date even if the closing subscription.canceled is lost.
-    expect(effectivePlan(ws(), periodEnd - 1)).toBe('pro');
-    expect(effectivePlan(ws(), periodEnd)).toBe('free');
-    expect(limitsFor(ws(), periodEnd)).toEqual(limitsFor({ plan: 'free', plan_expires_at: null }));
-  });
-
-  it('resumes a cancellation that was withdrawn', () => {
-    run(checkout('prod_pro'));
-    run(subscription('subscription.scheduled_cancel', { periodEnd: NOW + 12 * DAY, at: NOW + 2000 }));
-    expect(run(subscription('subscription.paid', { periodEnd: NOW + 42 * DAY, at: NOW + 3000 }))).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan_status: 'active', plan_expires_at: NOW + 42 * DAY + RENEWAL_GRACE_MS });
+  it('gives the plan back when a paused subscription is resumed', async () => {
+    await sell();
+    await change('sub_1', { status: 'paused' });
+    expect(await change('sub_1', { status: 'active' }, NOW + 2000)).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE });
   });
 });
 
-describe('event ordering and ownership', () => {
-  it.each([
-    ['subscription.canceled', 'canceled', 'access_until_period_end'],
-    ['subscription.scheduled_cancel', 'canceling', 'cancel_scheduled'],
-  ])('%s that overtakes its own payment event still gives the customer the time they paid for', (type, state, outcome) => {
-    const periodEnd = NOW + 20 * DAY;
-    // Delivered first, although it happened later.
-    expect(run(subscription(type, { status: state === 'canceled' ? 'canceled' : 'scheduled_cancel', periodEnd, at: NOW + 5000 }))).toBe(outcome);
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: state, plan_expires_at: periodEnd, billing_subscription_id: 'sub_1', billing_event_at: NOW + 5000 });
-    expect(listAudit(db, t.workspace.id)[0]!.detail).toBe(`free → pro (${type}); access until 2027-01-14`);
-    // The payment that happened before it arrives afterwards and must not re-activate the subscription.
-    const paid = subscription('subscription.paid', { periodEnd, at: NOW + 1000 });
-    expect(run(paid)).toBe('ignored_out_of_order');
-    expect(run(paid)).toBe('duplicate');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: state, plan_expires_at: periodEnd });
-    expect(effectivePlan(ws(), periodEnd - 1)).toBe('pro');
-    expect(effectivePlan(ws(), periodEnd)).toBe('free');
-    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id, state, event_at: NOW + 5000 });
+describe('order of delivery, lost and repeated events', () => {
+  it('ends up the same whichever of two events arrives first', async () => {
+    // Creem already holds the final state: paid, then cancelled with time left.
+    for (const order of [
+      ['subscription.paid', 'subscription.canceled'],
+      ['subscription.canceled', 'subscription.paid'],
+    ]) {
+      db = testDb();
+      t = await makeTenant(db);
+      creem = { sub_1: { status: 'canceled', periodEnd: END } };
+      for (const type of order) expect(await deliver(event(type))).toBe('access_until_period_end');
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceled', plan_expires_at: END });
+    }
   });
 
-  it.each([
-    ['subscription.expired', 'expired'],
-    ['subscription.paused', 'paused'],
-    ['subscription.canceled', 'canceled'],
-  ])('%s delivered before the payment it follows leaves the workspace on Free for good', (type, state) => {
-    expect(run(subscription(type, { status: state, periodEnd: NOW - 1000, at: NOW + 5000 }))).toBe('ignored_other_subscription');
-    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'none', billing_event_at: 0 });
-    expect(ledger()).toMatchObject({ state, event_at: NOW + 5000 });
-    // Its payment and checkout (both older) arrive late: the subscription is already over.
-    const paid = subscription('subscription.paid', { at: NOW + 1000 });
-    expect(run(paid)).toBe('ignored_out_of_order');
-    expect(run(checkout('prod_pro', { created_at: NOW }))).toBe('ignored_out_of_order');
-    expect(run(paid)).toBe('duplicate');
-    expect(ws()).toMatchObject({ plan: 'free', billing_subscription_id: null });
-    // Only something that really happened afterwards (the customer resumed) brings it back.
-    expect(run(subscription('subscription.paid', { at: NOW + 9000 }))).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
+  it('an old checkout that is sent again does not undo an upgrade', async () => {
+    const original = event('checkout.completed', { product: 'prod_pro' });
+    creem.sub_1 = { status: 'active', product: 'prod_pro' };
+    await deliver(original);
+    await change('sub_1', { product: 'prod_biz' });
+    expect(ws().plan).toBe('business');
+    // Creem gives a resent event a new id and a new time; its content is the old one.
+    expect(await deliver({ ...original, id: 'evt_resent', created_at: NOW + 5000 }, NOW + 5000)).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active' });
+    expect(audit().map((a) => a.detail)).toEqual(['pro → business (subscription sub_1: active)', 'free → pro (subscription sub_1: active)']);
   });
 
-  it('lets the event that ends a subscription win over a grant with the same timestamp, in either order', () => {
-    const at = NOW + 5000;
-    const ended = () => subscription('subscription.expired', { status: 'expired', at });
-    const paid = () => subscription('subscription.paid', { at });
-    expect(run(ended())).toBe('ignored_other_subscription');
-    expect(run(paid())).toBe('ignored_out_of_order');
+  it('an old payment notice that is sent again does not revive a cancelled subscription', async () => {
+    await sell();
+    await change('sub_1', { status: 'canceled', periodEnd: NOW - DAY });
+    expect(await deliver(event('subscription.paid'), NOW + 5000)).toBe('recorded');
+    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled' });
+  });
+
+  it('an old cancellation that is sent again does not end a subscription that was resumed', async () => {
+    await sell();
+    await change('sub_1', { status: 'scheduled_cancel' });
+    await change('sub_1', { status: 'active' }, NOW + 2000);
+    expect(await deliver(event('subscription.scheduled_cancel'), NOW + 5000)).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + GRACE });
+  });
+
+  it('never replaces a newer answer from Creem with an older one', async () => {
+    await sell('sub_1', 'prod_pro', NOW);
+    // Two lookups overlap: the one started later is recorded first.
+    expect(await change('sub_1', { product: 'prod_biz' }, NOW + 10_000)).toBe('plan_granted');
+    creem.sub_1 = { status: 'active', product: 'prod_pro' };
+    expect(await deliver(event('subscription.update'), NOW + 5000)).toBe('ignored_out_of_order');
+    expect(ws().plan).toBe('business');
+    expect(ledger()).toMatchObject({ plan: 'business', event_at: NOW + 10_000 });
+  });
+
+  it('processes a redelivered event exactly once', async () => {
+    creem.sub_1 = { status: 'active' };
+    const e = event('checkout.completed');
+    expect(await deliver(e)).toBe('plan_granted');
+    creem.sub_1 = { status: 'active', product: 'prod_biz' };
+    expect(await deliver(e, NOW + 1000)).toBe('duplicate');
+    expect(calls()).toHaveLength(1);
+    expect(ws().plan).toBe('pro');
+    expect(count(db, 'billing_events')).toBe(1);
+  });
+
+  it('records every event with its outcome', async () => {
+    quiet();
+    await sell();
+    creem.sub_x = { status: 'active', product: 'prod_unknown' };
+    await deliver(event('subscription.paid', { sub: 'sub_x' }));
+    await deliver(event('checkout.completed', { sub: null }));
+    expect(db.prepare('SELECT event_type, outcome, workspace_id FROM billing_events ORDER BY rowid').all()).toEqual([
+      { event_type: 'checkout.completed', outcome: 'plan_granted', workspace_id: t.workspace.id },
+      { event_type: 'subscription.paid', outcome: 'ignored_unknown_product', workspace_id: null },
+      { event_type: 'checkout.completed', outcome: 'recorded', workspace_id: null },
+    ]);
+  });
+});
+
+describe('whose subscription it is', () => {
+  it('goes by the workspace Creem has on the subscription, before what the event says', async () => {
+    const other = await makeTenant(db);
+    creem.sub_1 = { status: 'active', workspace: t.workspace.id };
+    expect(await deliver(event('checkout.completed', { workspace: other.workspace.id }))).toBe('plan_granted');
+    expect(ws().plan).toBe('pro');
+    expect(wsOf(other.workspace.id).plan).toBe('free');
+  });
+
+  it('uses the event’s workspace when Creem’s record names none, and then the customer', async () => {
+    creem.sub_1 = { status: 'active', workspace: null };
+    expect(await deliver(event('checkout.completed'))).toBe('plan_granted');
+    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id });
+    // A second subscription that names no workspace anywhere: the customer has exactly one.
+    creem.sub_2 = { status: 'active', product: 'prod_biz', workspace: null };
+    expect(await deliver(event('subscription.paid', { sub: 'sub_2', workspace: null }))).toBe('plan_granted');
+    expect(ledger('sub_2')).toMatchObject({ workspace_id: t.workspace.id });
+  });
+
+  it('never guesses between two workspaces of one customer', async () => {
+    quiet();
+    const other = await makeTenant(db);
+    db.prepare(`UPDATE workspaces SET billing_customer_id = 'cust_1'`).run();
+    creem.sub_1 = { status: 'active', workspace: null };
+    expect(await deliver(event('subscription.paid', { workspace: null }))).toBe('ignored_unknown_workspace');
     expect(ws().plan).toBe('free');
-
-    db.prepare('DELETE FROM billing_subscriptions').run();
-    expect(run(paid())).toBe('plan_granted');
-    expect(run(ended())).toBe('plan_revoked');
-    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'expired' });
-  });
-
-  it('does not adopt a cancellation for another subscription while the workspace runs on a live one', () => {
-    run(checkout('prod_pro'));
-    expect(run(subscription('subscription.canceled', { sub: 'sub_9', product: 'prod_biz', status: 'canceled', periodEnd: NOW + 20 * DAY, at: NOW + 5000 }))).toBe('ignored_other_subscription');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', billing_subscription_id: 'sub_1' });
-  });
-
-  it('does not adopt a cancellation for a product it does not sell, or one it cannot attribute', () => {
-    expect(run(subscription('subscription.canceled', { product: 'prod_other', status: 'canceled', periodEnd: NOW + 20 * DAY }))).toBe('ignored_unknown_product');
-    expect(run(subscription('subscription.canceled', { sub: 'sub_7', status: 'canceled', periodEnd: NOW + 20 * DAY, metadata: null }))).toBe('ignored_unknown_workspace');
-    expect(ws()).toMatchObject({ plan: 'free', billing_subscription_id: null });
+    expect(wsOf(other.workspace.id).plan).toBe('free');
   });
 
   it('never lets one subscription unlock a second workspace', async () => {
     const other = await makeTenant(db);
-    run(checkout('prod_pro'));
-    // Same subscription, replayed with another workspace in its metadata.
-    expect(run(checkout('prod_biz', { created_at: NOW + 1000 }, other.workspace.id))).toBe('plan_granted');
-    expect(run(subscription('subscription.paid', { product: 'prod_biz', at: NOW + 2000, metadata: { workspace_id: other.workspace.id } }))).toBe('plan_granted');
-    expect(reload(db, other).workspace).toMatchObject({ plan: 'free', billing_subscription_id: null });
+    await sell();
+    // Everything now points at the other workspace; the subscription stays where it was first bound.
+    creem.sub_1 = { status: 'active', product: 'prod_biz', workspace: other.workspace.id };
+    expect(await deliver(event('subscription.update', { workspace: other.workspace.id }), NOW + 1000)).toBe('plan_granted');
     expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_1' });
-    expect(count(db, 'workspaces', `billing_subscription_id = 'sub_1'`)).toBe(1);
-    // The database refuses it as well.
-    expect(() => db.prepare(`UPDATE workspaces SET billing_subscription_id = 'sub_1' WHERE id = ?`).run(other.workspace.id)).toThrow(/UNIQUE/);
+    expect(wsOf(other.workspace.id)).toMatchObject({ plan: 'free', billing_subscription_id: null });
+    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id });
   });
 
-  it('keeps a subscription with the workspace it was first bound to, whatever happens to that workspace later', async () => {
-    const other = await makeTenant(db);
-    run(checkout('prod_pro'));
-    run(secondCheckout('prod_biz', NOW + 1000));
-    expect(ws().billing_subscription_id).toBe('sub_2');
-    // sub_1 no longer backs the first workspace, but it still cannot be moved to another one.
-    expect(run(secondCheckout('prod_biz', NOW + 2000, 'sub_1', other.workspace.id))).toBe('ignored_other_subscription');
-    expect(run(subscription('subscription.paid', { product: 'prod_biz', at: NOW + 3000, metadata: { workspace_id: other.workspace.id } }))).toBe('ignored_other_subscription');
-    expect(reload(db, other).workspace).toMatchObject({ plan: 'free', billing_subscription_id: null });
-    expect(ledger('sub_1')).toMatchObject({ workspace_id: t.workspace.id, state: 'superseded' });
-  });
-});
-
-describe('a second checkout while a subscription is still being billed', () => {
-  beforeEach(() => {
-    run(checkout('prod_pro'));
-  });
-
-  it('moves the workspace to the new subscription and marks the old one for cancellation', () => {
-    expect(run(secondCheckout())).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
-    expect(ledger('sub_1')).toMatchObject({ workspace_id: t.workspace.id, state: 'superseded', cancel_requested_at: null });
-    expect(ledger('sub_2')).toMatchObject({ workspace_id: t.workspace.id, state: 'active' });
-    expect(listAudit(db, t.workspace.id).map((a) => a.detail)).toContain('subscription sub_1 was replaced by sub_2 while still live; it is being cancelled');
-  });
-
-  it('cancels the replaced subscription at Creem, once, after confirming that the new one is running', async () => {
-    run(secondCheckout());
-    const api = creemApi({ sub_1: 'active', sub_2: 'active' });
-    expect(await sweep(api)).toBe(1);
-    expect(calls(api)).toEqual(['GET /v1/subscriptions?subscription_id=sub_2', 'GET /v1/subscriptions?subscription_id=sub_1', 'POST /v1/subscriptions/sub_1/cancel']);
-    const [, init] = api.mock.calls[2] as unknown as [string, RequestInit];
-    expect((init.headers as Record<string, string>)['x-api-key']).toBe('creem_live_key');
-    expect(JSON.parse(init.body as string)).toEqual({ mode: 'immediate' });
-    expect(ledger('sub_1')).toMatchObject({ state: 'superseded', cancel_requested_at: NOW + 5000 });
-    expect(listAudit(db, t.workspace.id)[0]).toMatchObject({ actor_type: 'system', detail: 'replaced subscription sub_1 cancelled at Creem; refund its last charge there if the customer paid twice' });
-    // Nothing left to cancel, and the subscription the workspace runs on is never touched.
-    const again = creemApi({ sub_1: 'canceled', sub_2: 'active' });
-    expect(await sweep(again)).toBe(0);
-    expect(again).not.toHaveBeenCalled();
-    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', billing_subscription_id: 'sub_2' });
-  });
-
-  it('cancels the right one whichever checkout webhook is delivered first', async () => {
-    // Two checkouts were paid, at NOW (sub_1) and NOW + 1000 (sub_2). This time the newer one arrives first.
-    const other = await makeTenant(db);
-    expect(run(secondCheckout('prod_biz', NOW + 1000, 'sub_b', other.workspace.id))).toBe('plan_granted');
-    expect(run(secondCheckout('prod_pro', NOW, 'sub_a', other.workspace.id))).toBe('ignored_other_subscription');
-    expect(reload(db, other).workspace).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_b' });
-    // The one that lost is on record and queued, not forgotten.
-    expect(ledger('sub_a')).toMatchObject({ workspace_id: other.workspace.id, state: 'superseded', cancel_requested_at: null });
-    expect(listAudit(db, other.workspace.id).map((a) => a.detail)).toContain('subscription sub_a was also paid for while sub_b is running; it is being cancelled');
-    const api = creemApi({ sub_a: 'active', sub_b: 'active', sub_1: 'active' });
-    expect(await sweep(api)).toBe(1);
-    expect(calls(api)).toContain('POST /v1/subscriptions/sub_a/cancel');
-    expect(calls(api)).not.toContain('POST /v1/subscriptions/sub_b/cancel');
-    // Its own later events change nothing.
-    expect(run(subscription('subscription.paid', { sub: 'sub_a', at: NOW + 9000, metadata: { workspace_id: other.workspace.id } }))).toBe('ignored_other_subscription');
-    expect(reload(db, other).workspace).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_b' });
-  });
-
-  it('does not treat an old checkout that is sent again as a new purchase', async () => {
-    // Pro (sub_1) is cancelled mid-period, then the customer buys Business (sub_2).
-    run(subscription('subscription.canceled', { status: 'canceled', periodEnd: NOW + 10 * DAY, at: NOW + 1000 }));
-    expect(run(secondCheckout('prod_biz', NOW + 2000))).toBe('plan_granted');
-    expect(ledger('sub_1')).toMatchObject({ state: 'canceled' });
-    // An operator resends the original Pro checkout; Creem gives it a new id and a new timestamp.
-    const resent = checkout('prod_pro', { created_at: NOW + 3 * DAY });
-    expect(run(resent, NOW + 3 * DAY)).toBe('ignored_out_of_order');
-    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', billing_subscription_id: 'sub_2' });
-    expect(ledger('sub_2')).toMatchObject({ state: 'active', cancel_requested_at: null });
-    const api = creemApi({ sub_1: 'canceled', sub_2: 'active' });
-    expect(await sweep(api, NOW + 3 * DAY)).toBe(0);
-    expect(calls(api).filter((c) => c.startsWith('POST'))).toEqual([]);
-    // Nor does it bring back a subscription that ended, when nothing else is running.
-    run(subscription('subscription.canceled', { sub: 'sub_2', product: 'prod_biz', status: 'canceled', periodEnd: NOW, at: NOW + 4 * DAY }), NOW + 4 * DAY);
-    expect(run(checkout('prod_pro', { created_at: NOW + 5 * DAY }), NOW + 5 * DAY)).toBe('ignored_out_of_order');
-    expect(ws()).toMatchObject({ plan: 'free', billing_subscription_id: 'sub_2' });
-  });
-
-  it('never cancels a subscription unless the one replacing it is running at Creem', async () => {
-    run(secondCheckout());
-    // The "replacement" turns out to be dead at Creem while the replaced one is alive and paid.
-    const api = creemApi({ sub_1: { status: 'active', product: 'prod_pro', periodEnd: NOW + 20 * DAY }, sub_2: 'canceled' });
-    expect(await sweep(api)).toBe(1);
-    expect(calls(api)).toEqual(['GET /v1/subscriptions?subscription_id=sub_2', 'GET /v1/subscriptions?subscription_id=sub_1']);
-    // The workspace is put back on the subscription that is really paying.
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', billing_subscription_id: 'sub_1', plan_expires_at: NOW + 20 * DAY + RENEWAL_GRACE_MS });
-    expect(ledger('sub_1')).toMatchObject({ state: 'active', cancel_requested_at: null });
-    expect(ledger('sub_2')).toMatchObject({ state: 'canceled' });
-    expect(listAudit(db, t.workspace.id)[0]!.detail).toBe('subscription sub_2 is not running at Creem (canceled); the workspace stays on sub_1 (pro), which was not cancelled');
-    // Its renewals count again.
-    expect(run(subscription('subscription.paid', { periodEnd: NOW + 50 * DAY, at: NOW + 20 * DAY }), NOW + 20 * DAY)).toBe('plan_granted');
-  });
-
-  it('leaves both alone while Creem cannot say which one is running', async () => {
-    run(secondCheckout());
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    for (const api of [creemApi({ sub_1: 'active', sub_2: 503 }), creemApi({ sub_1: 503, sub_2: 'active' }), creemApi({ sub_1: 'past_due', sub_2: 'past_due' })]) {
-      expect(await sweep(api, NOW + 30 * DAY)).toBe(0);
-      expect(calls(api).filter((c) => c.startsWith('POST'))).toEqual([]);
-      db.prepare('UPDATE billing_subscriptions SET cancel_next_at = 0').run();
-    }
-    spy.mockRestore();
-    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
-    expect(ledger('sub_1')).toMatchObject({ state: 'superseded', cancel_requested_at: null });
-  });
-
-  it('keeps trying until Creem confirms, with growing pauses', async () => {
-    run(secondCheckout());
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const failing = creemApi({ sub_1: 'active', sub_2: 'active' }, 503);
-    expect(await sweep(failing, NOW + 5000)).toBe(0);
-    expect(ledger('sub_1')).toMatchObject({ cancel_requested_at: null });
-    const attempt = () => db.prepare(`SELECT cancel_attempts AS attempts, cancel_next_at AS next FROM billing_subscriptions WHERE id = 'sub_1'`).get() as { attempts: number; next: number };
-    expect(attempt()).toEqual({ attempts: 1, next: NOW + 5000 + 5 * 60_000 });
-    // Not due yet: nothing is asked.
-    const early = creemApi({ sub_1: 'active', sub_2: 'active' });
-    expect(await sweep(early, NOW + 60_000)).toBe(0);
-    expect(early).not.toHaveBeenCalled();
-    expect(await sweep(creemApi({ sub_1: 'active', sub_2: 'active' }, 503), NOW + DAY)).toBe(0);
-    expect(attempt()).toEqual({ attempts: 2, next: NOW + DAY + 10 * 60_000 });
-    // Without API access nothing is attempted or recorded as done.
-    expect(await cancelSupersededSubscriptions(db, ENV, creemApi({ sub_1: 'active', sub_2: 'active' }) as unknown as typeof fetch, NOW + 2 * DAY)).toBe(0);
-    spy.mockRestore();
-    expect(await sweep(creemApi({ sub_1: 'active', sub_2: 'active' }), NOW + 2 * DAY)).toBe(1);
-    expect(ledger('sub_1')).toMatchObject({ cancel_requested_at: NOW + 2 * DAY });
-    // A subscription Creem no longer knows, or has already ended, needs no cancelling.
-    run(secondCheckout('prod_biz', NOW + 3 * DAY, 'sub_3'), NOW + 3 * DAY);
-    const gone = creemApi({ sub_2: 404, sub_3: 'active' });
-    expect(await sweep(gone, NOW + 3 * DAY)).toBe(1);
-    expect(calls(gone).filter((c) => c.startsWith('POST'))).toEqual([]);
-    expect(ledger('sub_2')).toMatchObject({ state: 'superseded', cancel_requested_at: NOW + 3 * DAY });
-  });
-
-  it('does not let subscriptions that cannot be cancelled hold up the others', async () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const insert = db.prepare(`INSERT INTO billing_subscriptions (id, workspace_id, state, event_at, created_at) VALUES (?, ?, 'superseded', ?, ?)`);
-    for (let i = 0; i < 25; i++) insert.run(`stuck_${String(i).padStart(2, '0')}`, t.workspace.id, NOW, NOW - 1000 + i);
-    const api = (ok: string[]) => creemApi(Object.fromEntries([['sub_1', 'active'], ['sub_2', 'active'], ...Array.from({ length: 25 }, (_, i) => [`stuck_${String(i).padStart(2, '0')}`, 'active'])]), (id) => (ok.includes(id) ? 200 : 503));
-    expect(await sweep(api([]), NOW + 1000)).toBe(0);
-    // A new one is queued behind twenty-five that keep failing.
-    run(secondCheckout('prod_biz', NOW + 2000), NOW + 2000);
-    const next = api(['sub_1']);
-    expect(await sweep(next, NOW + 3000)).toBe(1);
-    expect(calls(next)).toContain('POST /v1/subscriptions/sub_1/cancel');
-    expect(ledger('sub_1')).toMatchObject({ cancel_requested_at: NOW + 3000 });
-    spy.mockRestore();
-  });
-
-  it('ignores everything the replaced subscription reports afterwards, including its own cancellation', () => {
-    run(secondCheckout());
-    expect(run(subscription('subscription.canceled', { sub: 'sub_1', status: 'canceled', periodEnd: NOW + 20 * DAY, at: NOW + 6000 }))).toBe('ignored_other_subscription');
-    expect(run(subscription('subscription.paid', { sub: 'sub_1', at: NOW + 7000 }))).toBe('ignored_other_subscription');
-    expect(run(secondCheckout('prod_pro', NOW + 8000, 'sub_1'))).toBe('ignored_other_subscription');
-    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', billing_subscription_id: 'sub_2' });
-    expect(ledger('sub_1')).toMatchObject({ state: 'superseded' });
-  });
-
-  it('queues nothing when the new checkout follows a subscription that Creem cancelled', async () => {
-    run(subscription('subscription.canceled', { status: 'canceled', periodEnd: NOW - 1000, at: NOW + 1000 }));
-    run(secondCheckout('prod_biz', NOW + 2000));
-    expect(ledger('sub_1')).toMatchObject({ state: 'canceled' });
-    expect(listAudit(db, t.workspace.id).some((a) => a.detail?.includes('replaced'))).toBe(false);
-    const api = creemApi({ sub_1: 'canceled', sub_2: 'active' });
-    expect(await sweep(api)).toBe(0);
-    expect(api).not.toHaveBeenCalled();
-  });
-
-  it('cancels an expired or paused subscription that was replaced, because Creem may still retry its payment', async () => {
-    run(subscription('subscription.expired', { status: 'expired', at: NOW + 1000 }));
-    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'expired' });
-    expect(run(secondCheckout('prod_biz', NOW + 2000))).toBe('plan_granted');
-    expect(ledger('sub_1')).toMatchObject({ state: 'superseded', cancel_requested_at: null });
-    expect(listAudit(db, t.workspace.id).map((a) => a.detail)).toContain('subscription sub_1 was replaced by sub_2; it is being cancelled in case it can still charge');
-    // The retried payment of the old subscription succeeds before the cancellation got through.
-    expect(run(subscription('subscription.paid', { sub: 'sub_1', at: NOW + 3000 }))).toBe('ignored_other_subscription');
-    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
-    const api = creemApi({ sub_1: 'active', sub_2: 'active' });
-    expect(await sweep(api)).toBe(1);
-    expect(calls(api)).toContain('POST /v1/subscriptions/sub_1/cancel');
-  });
-
-  it('queues a subscription of the same workspace that turns out to be paid for next to the running one', async () => {
-    // sub_9 was this workspace's subscription once; the ledger knows it, the workspace has moved on.
-    db.prepare(`INSERT INTO billing_subscriptions (id, workspace_id, state, event_at, created_at) VALUES ('sub_9', ?, 'expired', ?, ?)`).run(t.workspace.id, NOW - DAY, NOW - DAY);
-    expect(run(subscription('subscription.paid', { sub: 'sub_9', at: NOW + 4000, metadata: null }))).toBe('ignored_other_subscription');
-    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
-    expect(ledger('sub_9')).toMatchObject({ state: 'superseded', cancel_requested_at: null });
-    // A status event of a subscription nobody here has seen proves no payment: it is only ignored.
-    expect(run(subscription('subscription.active', { sub: 'sub_x', product: 'prod_biz', at: NOW + 5000 }))).toBe('ignored_other_subscription');
-    expect(ledger('sub_x')).toBeUndefined();
-  });
-});
-
-describe('idempotency (billing_events)', () => {
-  it('processes an event again once the reason it was ignored has been fixed', () => {
-    // The product id was not configured yet when the payment came in.
-    const paid = checkout('prod_new_pro');
-    expect(run(paid)).toBe('ignored_unknown_product');
+  it('keeps a subscription it cannot attribute and hands it to its workspace when an event names it, at what it is worth then', async () => {
+    quiet();
+    // A cancellation with paid time left, about a subscription nothing is known of yet.
+    creem.sub_1 = { status: 'canceled', product: 'prod_biz', workspace: null, customer: 'cust_unknown' };
+    const first = event('subscription.canceled', { workspace: null, customer: null });
+    expect(await deliver(first)).toBe('ignored_unknown_workspace');
+    expect(ledger()).toMatchObject({ workspace_id: null, state: 'canceled', plan: 'business', paid_through: END });
     expect(ws().plan).toBe('free');
-    // The operator fixes CREEM_PRODUCT_PRO and resends the event from Creem.
-    expect(processBillingEvent(db, paid, { ...ENV, CREEM_PRODUCT_PRO: 'prod_new_pro' }, NOW)).toBe('plan_granted');
-    expect(ws().plan).toBe('pro');
-    expect(db.prepare('SELECT outcome FROM billing_events WHERE id = ?').get(paid.id)).toEqual({ outcome: 'plan_granted' });
-    expect(count(db, 'billing_events')).toBe(1);
-    // From here on it is an ordinary duplicate.
-    expect(processBillingEvent(db, paid, { ...ENV, CREEM_PRODUCT_PRO: 'prod_new_pro' }, NOW)).toBe('duplicate');
+    // Its (older) payment event is delivered afterwards and names the workspace.
+    expect(await deliver(event('subscription.paid'), NOW + 1000)).toBe('access_until_period_end');
+    // The plan is the one Creem states now, not whatever the older event carried.
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'canceled', plan_expires_at: END, billing_subscription_id: 'sub_1' });
+    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id });
   });
 
-  it('processes an event again once its workspace exists', () => {
-    const orphan = checkout('prod_pro', {}, 'ws_restored_later');
-    expect(run(orphan)).toBe('ignored_unknown_workspace');
-    expect(run(orphan)).toBe('ignored_unknown_workspace');
-    expect(count(db, 'billing_events')).toBe(1);
-    // The workspace appears (e.g. restored from a backup) and the event is resent.
-    db.prepare(`INSERT INTO workspaces (id, name, created_at) VALUES ('ws_restored_later', 'Restored', ?)`).run(NOW);
-    expect(run(orphan)).toBe('plan_granted');
-    expect(db.prepare(`SELECT plan, billing_subscription_id FROM workspaces WHERE id = 'ws_restored_later'`).get()).toEqual({ plan: 'pro', billing_subscription_id: 'sub_1' });
-    expect(db.prepare('SELECT outcome, workspace_id FROM billing_events WHERE id = ?').get(orphan.id)).toEqual({ outcome: 'plan_granted', workspace_id: 'ws_restored_later' });
-    expect(run(orphan)).toBe('duplicate');
-    expect(count(db, 'billing_events')).toBe(1);
+  it('processes an event again once the reason it was ignored has been fixed', async () => {
+    quiet();
+    creem.sub_1 = { status: 'active', product: 'prod_new' };
+    const e = event('checkout.completed');
+    expect(await deliver(e)).toBe('ignored_unknown_product');
+    // Nothing was decided on the way: no owner fixed, no plan given.
+    expect(ledger()).toBeUndefined();
     expect(ws().plan).toBe('free');
-  });
-
-  it('remembers a wind-down it could not attribute, so that an older payment cannot revive the subscription', () => {
-    const orphan = subscription('subscription.expired', { status: 'expired', at: NOW + 5000, metadata: { workspace_id: 'ws_restored_later' } });
-    expect(run(orphan)).toBe('ignored_unknown_workspace');
-    expect(ledger()).toMatchObject({ workspace_id: null, state: 'expired', event_at: NOW + 5000 });
-    // The older payment says whose subscription it is, but it stays ended.
-    expect(run(subscription('subscription.paid', { at: NOW + 1000 }))).toBe('ignored_out_of_order');
-    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id, state: 'expired' });
-    expect(ws()).toMatchObject({ plan: 'free', billing_subscription_id: null });
-    // Resending the wind-down once the workspace is known still changes no plan: there was none to end.
-    expect(run(orphan)).toBe('ignored_other_subscription');
-    expect(run(orphan)).toBe('duplicate');
-    expect(ws().plan).toBe('free');
-  });
-
-  it.each([
-    ['subscription.scheduled_cancel', 'scheduled_cancel', 'canceling', 'cancel_scheduled', 'set to cancel'],
-    ['subscription.canceled', 'canceled', 'canceled', 'access_until_period_end', 'cancelled'],
-  ])('gives the paid time of an unattributed %s to the workspace its older payment names', (type, status, state, outcome, wording) => {
-    const periodEnd = NOW + 30 * DAY;
-    // The wind-down arrives first and names no workspace at all.
-    expect(run(subscription(type, { status, periodEnd, at: NOW + 5000, metadata: null }))).toBe('ignored_unknown_workspace');
-    expect(ledger()).toMatchObject({ workspace_id: null, state, period_end: periodEnd });
-    expect(ws().plan).toBe('free');
-    // The payment that happened before it arrives afterwards, with the workspace in its metadata.
-    const paid = subscription('subscription.paid', { periodEnd, at: NOW + 1000 });
-    expect(run(paid)).toBe(outcome);
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: state, plan_expires_at: periodEnd, billing_subscription_id: 'sub_1', billing_event_at: NOW + 5000 });
-    expect(ledger()).toMatchObject({ workspace_id: t.workspace.id, state, event_at: NOW + 5000 });
-    expect(listAudit(db, t.workspace.id)[0]!.detail).toBe(`free → pro (subscription sub_1 is ${wording}); access until 2027-01-24`);
-    expect(effectivePlan(ws(), periodEnd - 1)).toBe('pro');
-    expect(effectivePlan(ws(), periodEnd)).toBe('free');
-    expect(run(paid)).toBe('duplicate');
-    // It is winding down: the subscription is not active again, and a later stale payment changes nothing.
-    expect(run(subscription('subscription.paid', { periodEnd, at: NOW + 2000 }))).toBe('ignored_out_of_order');
-    expect(ws()).toMatchObject({ plan_status: state, plan_expires_at: periodEnd });
-  });
-
-  it('does not hand a cancelled subscription to a workspace that is running on another one', () => {
-    run(checkout('prod_pro'));
-    // No metadata, but the customer is known: it is this workspace's, and this workspace is busy.
-    expect(run(subscription('subscription.canceled', { sub: 'sub_8', product: 'prod_biz', status: 'canceled', periodEnd: NOW + 30 * DAY, at: NOW + 5000, metadata: null }))).toBe('ignored_other_subscription');
-    expect(run(subscription('subscription.paid', { sub: 'sub_8', product: 'prod_biz', at: NOW + 1000 }))).toBe('ignored_out_of_order');
-    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
-    expect(ledger('sub_8')).toMatchObject({ workspace_id: t.workspace.id, state: 'canceled' });
-  });
-
-  it('processes a redelivered event exactly once', () => {
-    const event = checkout('prod_pro');
-    expect(run(event)).toBe('plan_granted');
-    db.prepare(`UPDATE workspaces SET plan = 'free' WHERE id = ?`).run(t.workspace.id); // would be re-upgraded if replayed
-    expect(run(event)).toBe('duplicate');
-    expect(ws().plan).toBe('free');
-    expect(count(db, 'billing_events')).toBe(1);
-    expect(listAudit(db, t.workspace.id).filter((a) => a.action === 'billing.plan_changed')).toHaveLength(1);
-  });
-
-  it('records every event with its outcome, including irrelevant ones', () => {
-    n += 1;
-    expect(run({ id: `evt_refund_${n}`, eventType: 'refund.created', created_at: NOW, object: { id: 'ref_1', object: 'refund' } })).toBe('recorded');
-    expect(db.prepare('SELECT event_type, outcome FROM billing_events').all()).toEqual([{ event_type: 'refund.created', outcome: 'recorded' }]);
-    expect(ws().plan).toBe('free');
-  });
-});
-
-describe('cancellation and expiry', () => {
-  beforeEach(() => {
-    run(checkout('prod_pro'));
-  });
-
-  it('keeps paid access until the period end when cancelled mid-period', () => {
-    const periodEnd = NOW + 10 * DAY;
-    expect(run(subscription('subscription.canceled', { status: 'canceled', periodEnd }))).toBe('access_until_period_end');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceled', plan_expires_at: periodEnd });
-    expect(effectivePlan(ws(), periodEnd - 1)).toBe('pro');
-    expect(effectivePlan(ws(), periodEnd)).toBe('free');
-  });
-
-  it('downgrades immediately when the cancellation takes effect at period end', () => {
-    expect(run(subscription('subscription.canceled', { status: 'canceled', periodEnd: NOW - 1000 }))).toBe('plan_revoked');
-    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled' });
-    expect(listAudit(db, t.workspace.id)[0]!.detail).toBe('pro → free (subscription.canceled)');
-  });
-
-  it.each([
-    ['subscription.expired', 'expired'],
-    ['subscription.paused', 'paused'],
-  ])('%s downgrades to Free', (type, status) => {
-    expect(run(subscription(type))).toBe('plan_revoked');
-    expect(ws()).toMatchObject({ plan: 'free', plan_status: status });
-  });
-
-  it('marks a scheduled cancellation without removing access', () => {
-    expect(run(subscription('subscription.scheduled_cancel'))).toBe('cancel_scheduled');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceling' });
-  });
-
-  it('restores the plan when a payment arrives after an expiry', () => {
-    run(subscription('subscription.expired', { at: NOW + 1000 }));
-    expect(run(subscription('subscription.paid', { at: NOW + 2000 }))).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active' });
-  });
-
-  /** A second checkout (new subscription sub_2 for Business) while Pro subscription sub_1 is still running. */
-  function switchToBusinessViaNewCheckout() {
-    const event = checkout('prod_biz', { created_at: NOW + 1000 });
-    (event.object!.subscription as { id: string }).id = 'sub_2';
-    expect(run(event)).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
-  }
-
-  it('ignores the old subscription being cancelled after a switch to a new one', () => {
-    switchToBusinessViaNewCheckout();
-    expect(run(subscription('subscription.canceled', { sub: 'sub_1', status: 'canceled', periodEnd: NOW - 1, at: NOW + 2000 }))).toBe('ignored_other_subscription');
+    const fixed = { ...API_ENV, CREEM_PRODUCT_BUSINESS: 'prod_new' };
+    expect(await handleBillingEvent(db, e, fixed, api as unknown as typeof fetch, NOW + 1000)).toBe('plan_granted');
     expect(ws().plan).toBe('business');
+    expect(count(db, 'billing_events')).toBe(1);
   });
 
-  it.each(['subscription.paid', 'subscription.active', 'subscription.update'])('a later %s of the superseded subscription cannot overwrite the newer plan', (type) => {
-    switchToBusinessViaNewCheckout();
-    // Genuinely newer event (a renewal of the old Pro subscription), so the timestamp guard alone would not stop it.
-    expect(run(subscription(type, { sub: 'sub_1', product: 'prod_pro', at: NOW + 40 * DAY }), NOW + 40 * DAY)).toBe('ignored_other_subscription');
-    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
-  });
-
-  it('only a completed checkout may replace a live subscription', () => {
-    expect(run(subscription('subscription.active', { sub: 'sub_2', product: 'prod_biz', at: NOW + 1000 }))).toBe('ignored_other_subscription');
-    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
-  });
-
-  it('accepts a brand-new subscription once the previous one has ended', () => {
-    run(subscription('subscription.expired', { at: NOW + 1000 }));
-    expect(run(subscription('subscription.active', { sub: 'sub_2', product: 'prod_biz', at: NOW + 2000 }))).toBe('plan_granted');
-    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
-  });
-
-  it('ignores a stale event that arrives after a newer one', () => {
-    run(subscription('subscription.paid', { at: NOW + 60_000 }));
-    expect(run(subscription('subscription.expired', { at: NOW + 30_000 }))).toBe('ignored_out_of_order');
-    expect(ws().plan).toBe('pro');
+  it('processes an event again once its workspace exists', async () => {
+    quiet();
+    creem.sub_1 = { status: 'active', workspace: 'ws_later', customer: 'cust_later' };
+    const e = event('checkout.completed', { workspace: 'ws_later', customer: 'cust_later' });
+    expect(await deliver(e)).toBe('ignored_unknown_workspace');
+    db.prepare(`INSERT INTO workspaces (id, name, created_at) VALUES ('ws_later', 'Later', ?)`).run(NOW);
+    expect(await deliver(e, NOW + 1000)).toBe('plan_granted');
+    expect(wsOf('ws_later')).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
   });
 });
 
-describe('startPlanChange (checkout vs. in-place upgrade)', () => {
-  const BILLING_ENV = { ...ENV, APP_URL: 'https://quotesign.test', BILLING_PROVIDER: 'creem', CREEM_API_KEY: 'creem_live_key', CREEM_WEBHOOK_SECRET: 'integration-test-webhook-secret' };
-  const buyer = () => ({ ...t.actor, email: t.user.email });
+describe('two subscriptions for one workspace', () => {
+  const second = (product = 'prod_biz', now = NOW + 1000, type = 'checkout.completed') => {
+    creem.sub_2 = { status: 'active', product, periodEnd: END + 5 * DAY };
+    return deliver(event(type, { sub: 'sub_2' }), now);
+  };
 
-  it('opens a new checkout when the workspace has no running subscription', async () => {
-    const fetchMock = vi.fn(async () => Response.json({ checkout_url: 'https://checkout.creem.io/ch_9' }));
-    const res = await startPlanChange(db, ws(), buyer(), 'pro', BILLING_ENV, fetchMock as unknown as typeof fetch, NOW);
-    expect(res).toEqual({ kind: 'checkout', url: 'https://checkout.creem.io/ch_9' });
-    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('https://api.creem.io/v1/checkouts');
+  it('runs on the higher plan and tells the owner about the other one, without touching either at Creem', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await sell();
+    expect(await second()).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', plan_expires_at: END + 5 * DAY + GRACE, billing_subscription_id: 'sub_2' });
+    expect(ledger('sub_1')).toMatchObject({ state: 'active', plan: 'pro', paid_through: END + GRACE });
+    expect(duplicateSubscriptions(db, ws(), NOW).map((s) => s.id)).toEqual(['sub_1']);
+    expect(audit().map((a) => a.detail)).toEqual([
+      'also paying for sub_1 (pro) while running on subscription sub_2 (business); cancel what is not wanted in the customer portal',
+      'pro → business (subscription sub_2: active)',
+      'free → pro (subscription sub_1: active)',
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    // QuoteSign only ever reads.
+    expect(calls()).toEqual(lookups('sub_1', 'sub_2'));
+  });
+
+  it.each<[string, [string, string][]]>([
+    ['Pro first', [['sub_1', 'checkout.completed'], ['sub_2', 'checkout.completed']]],
+    ['Business first', [['sub_2', 'checkout.completed'], ['sub_1', 'checkout.completed']]],
+    ['a renewal of the first in between', [['sub_1', 'checkout.completed'], ['sub_1', 'subscription.paid'], ['sub_2', 'checkout.completed']]],
+    ['the second known only from a payment notice', [['sub_1', 'checkout.completed'], ['sub_2', 'subscription.paid']]],
+    ['everything late and backwards', [['sub_2', 'subscription.paid'], ['sub_1', 'subscription.paid'], ['sub_2', 'checkout.completed'], ['sub_1', 'checkout.completed']]],
+  ])('ends up the same whatever the order of delivery: %s', async (_label, deliveries) => {
+    quiet();
+    creem = { sub_1: { status: 'active', product: 'prod_pro' }, sub_2: { status: 'active', product: 'prod_biz', periodEnd: END + 5 * DAY } };
+    let at = NOW;
+    for (const [sub, type] of deliveries) await deliver(event(type, { sub }), (at += 1000));
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', plan_expires_at: END + 5 * DAY + GRACE, billing_subscription_id: 'sub_2' });
+    expect(duplicateSubscriptions(db, ws(), at).map((s) => s.id)).toEqual(['sub_1']);
+    expect(audit().filter((a) => a.detail.startsWith('also paying'))).toHaveLength(1);
+    expect(calls().every((c) => c.startsWith('GET '))).toBe(true);
+  });
+
+  it('reports a second subscription that does not change the plan', async () => {
+    quiet();
+    await sell('sub_1', 'prod_biz');
+    expect(await second('prod_pro', NOW + 1000, 'subscription.paid')).toBe('duplicate_subscription');
+    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_1' });
+    expect(ledger('sub_2')).toMatchObject({ workspace_id: t.workspace.id, state: 'active', plan: 'pro' });
+    expect(duplicateSubscriptions(db, ws(), NOW).map((s) => s.id)).toEqual(['sub_2']);
+    expect(audit()[0]!.detail).toBe('also paying for sub_2 (pro) while running on subscription sub_1 (business); cancel what is not wanted in the customer portal');
+  });
+
+  it('between two of the same plan, runs on the one paid for longest', async () => {
+    quiet();
+    await sell();
+    expect(await second('prod_pro')).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_2', plan_expires_at: END + 5 * DAY + GRACE });
+    expect(duplicateSubscriptions(db, ws(), NOW).map((s) => s.id)).toEqual(['sub_1']);
+  });
+
+  it('says so once, not at every renewal', async () => {
+    quiet();
+    await sell();
+    await second();
+    await change('sub_1', { periodEnd: END + 30 * DAY }, NOW + 2000, 'subscription.paid');
+    await change('sub_2', { periodEnd: END + 35 * DAY }, NOW + 3000, 'subscription.paid');
+    expect(audit().filter((a) => a.detail.startsWith('also paying'))).toHaveLength(1);
+  });
+
+  it('stops reporting it once the owner has cancelled one of them', async () => {
+    quiet();
+    await sell();
+    await second();
+    expect(await change('sub_1', { status: 'canceled', periodEnd: NOW }, NOW + 2000, 'subscription.canceled')).toBe('recorded');
+    expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_2' });
+    expect(duplicateSubscriptions(db, ws(), NOW + 2000)).toEqual([]);
+  });
+
+  it('does not call an intended change of plan a duplicate', async () => {
+    // Business is set to end with its period; Pro was bought to follow it.
+    await sell('sub_1', 'prod_biz');
+    await change('sub_1', { status: 'scheduled_cancel' });
+    creem.sub_2 = { status: 'active', product: 'prod_pro', periodEnd: END + 5 * DAY };
+    expect(await deliver(event('checkout.completed', { sub: 'sub_2' }), NOW + 2000)).toBe('recorded');
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'canceling', plan_expires_at: END, billing_subscription_id: 'sub_1' });
+    expect(duplicateSubscriptions(db, ws(), NOW + 2000)).toEqual([]);
+    expect(audit().some((a) => a.detail.startsWith('also paying'))).toBe(false);
+  });
+
+  it('hands over to the other subscription when the one in use runs out, without any event', async () => {
+    await sell('sub_1', 'prod_biz');
+    await change('sub_1', { status: 'canceled', periodEnd: NOW + 10 * DAY }, NOW + 1000, 'subscription.canceled');
+    creem.sub_2 = { status: 'active', product: 'prod_pro', periodEnd: END + 5 * DAY };
+    await deliver(event('checkout.completed', { sub: 'sub_2' }), NOW + 2000);
+    // Business was paid for ten more days: it is not dropped for the lesser plan.
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'canceled', plan_expires_at: NOW + 10 * DAY, billing_subscription_id: 'sub_1' });
+    expect(getWorkspace(db, t.workspace.id, NOW + 10 * DAY - 1)).toMatchObject({ plan: 'business' });
+    const after = getWorkspace(db, t.workspace.id, NOW + 10 * DAY)!;
+    expect(after).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + 5 * DAY + GRACE, billing_subscription_id: 'sub_2' });
+    expect(effectivePlan(after, NOW + 10 * DAY)).toBe('pro');
+    expect(audit()[0]).toMatchObject({ actor_label: 'QuoteSign', detail: 'free → pro (subscription sub_2: active)' });
+    expect(calls()).toHaveLength(3);
+  });
+
+  it('never lets a late cancellation of a lesser subscription replace time that was paid for', async () => {
+    quiet();
+    // Business: cancelled with 30 days left.
+    await sell('sub_2', 'prod_biz');
+    await change('sub_2', { status: 'canceled' }, NOW + 1000, 'subscription.canceled');
+    // An older Pro subscription's cancellation, with two days left, arrives only now.
+    creem.sub_1 = { status: 'canceled', product: 'prod_pro', periodEnd: NOW + 2 * DAY };
+    expect(await deliver(event('subscription.canceled', { sub: 'sub_1' }), NOW + 2000)).toBe('recorded');
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'canceled', plan_expires_at: END, billing_subscription_id: 'sub_2' });
+    expect(effectivePlan(getWorkspace(db, t.workspace.id, NOW + 3 * DAY)!, NOW + 3 * DAY)).toBe('business');
+  });
+
+  it('accepts a brand-new subscription once the previous one has ended', async () => {
+    await sell();
+    await change('sub_1', { status: 'canceled', periodEnd: NOW }, NOW + 1000, 'subscription.canceled');
+    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled' });
+    creem.sub_2 = { status: 'active', product: 'prod_pro' };
+    expect(await deliver(event('checkout.completed', { sub: 'sub_2' }), NOW + 2000)).toBe('plan_granted');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', billing_subscription_id: 'sub_2' });
+    expect(duplicateSubscriptions(db, ws(), NOW + 2000)).toEqual([]);
+  });
+});
+
+describe('when Creem cannot be asked', () => {
+  it('keeps the event, changes nothing, and handles it when it is delivered again', async () => {
+    quiet();
+    creem.sub_1 = 503;
+    const e = event('checkout.completed');
+    await expectCode(() => deliver(e), 'billing_failed');
+    expect(ws().plan).toBe('free');
+    expect(ledger()).toBeUndefined();
+    expect(db.prepare('SELECT outcome, workspace_id FROM billing_events').all()).toEqual([{ outcome: 'pending', workspace_id: t.workspace.id }]);
+    creem.sub_1 = { status: 'active' };
+    expect(await deliver(e, NOW + 60_000)).toBe('plan_granted');
+    expect(ws().plan).toBe('pro');
+    expect(db.prepare('SELECT outcome FROM billing_events').all()).toEqual([{ outcome: 'plan_granted' }]);
+  });
+
+  it('is not configured without an API key, and says so instead of guessing', async () => {
+    await expectCode(() => handleBillingEvent(db, event('checkout.completed'), { ...API_ENV, CREEM_API_KEY: '' }, api as unknown as typeof fetch, NOW), 'billing_not_configured');
+    expect(api).not.toHaveBeenCalled();
+    expect(ws().plan).toBe('free');
+  });
+
+  describe('the daily job', () => {
+    const maintain = (now: number, env: Record<string, string | undefined> = API_ENV) => runBillingMaintenance(db, env, api as unknown as typeof fetch, now);
+
+    it('handles events that were kept', async () => {
+      quiet();
+      creem.sub_1 = 500;
+      await expectCode(() => deliver(event('checkout.completed')), 'billing_failed');
+      // Still down: nothing is lost.
+      expect(await maintain(NOW + DAY)).toEqual({ events: 0, subscriptions: 0 });
+      expect(count(db, 'billing_events', `outcome = 'pending'`)).toBe(1);
+      creem.sub_1 = { status: 'active' };
+      expect(await maintain(NOW + 2 * DAY)).toEqual({ events: 1, subscriptions: 0 });
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active' });
+      expect(await maintain(NOW + 3 * DAY)).toEqual({ events: 0, subscriptions: 0 });
+    });
+
+    it('extends a plan whose renewal webhook was lost', async () => {
+      await sell();
+      // Creem renewed; QuoteSign never heard. One day before the plan would lapse:
+      creem.sub_1 = { status: 'active', periodEnd: END + 30 * DAY };
+      expect(await maintain(END + GRACE - DAY)).toEqual({ events: 0, subscriptions: 1 });
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + 30 * DAY + GRACE });
+    });
+
+    it('records a subscription that ended without a word', async () => {
+      await sell();
+      creem.sub_1 = { status: 'canceled', periodEnd: END };
+      expect(await maintain(END + GRACE - DAY)).toEqual({ events: 0, subscriptions: 1 });
+      expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled', plan_expires_at: null });
+      // What is over is not asked about again.
+      api.mockClear();
+      expect(await maintain(END + GRACE + 5 * DAY)).toEqual({ events: 0, subscriptions: 0 });
+      expect(api).not.toHaveBeenCalled();
+    });
+
+    it('asks only about subscriptions whose paid time is running out, and not twice in a row', async () => {
+      await sell();
+      api.mockClear();
+      expect(await maintain(NOW + 10 * DAY)).toEqual({ events: 0, subscriptions: 0 });
+      expect(api).not.toHaveBeenCalled();
+      expect(await maintain(END + GRACE - DAY)).toEqual({ events: 0, subscriptions: 1 });
+      expect(await maintain(END + GRACE - DAY + 3_600_000)).toEqual({ events: 0, subscriptions: 0 });
+      expect(calls()).toEqual(lookups('sub_1'));
+    });
+
+    it('is not held up by one subscription that cannot be looked up, and never changes anything at Creem', async () => {
+      quiet();
+      await sell('sub_1');
+      const other = await makeTenant(db);
+      creem.sub_2 = { status: 'active', workspace: other.workspace.id, customer: 'cust_2' };
+      await deliver(event('checkout.completed', { sub: 'sub_2', workspace: other.workspace.id, customer: 'cust_2' }));
+      creem.sub_1 = 500;
+      creem.sub_2 = { status: 'active', workspace: other.workspace.id, customer: 'cust_2', periodEnd: END + 30 * DAY };
+      api.mockClear();
+      expect(await maintain(END + GRACE)).toEqual({ events: 0, subscriptions: 1 });
+      expect(wsOf(other.workspace.id).plan_expires_at).toBe(END + 30 * DAY + GRACE);
+      expect(calls()).toEqual(lookups('sub_1', 'sub_2'));
+      // A subscription Creem does not know is left as it is.
+      delete creem.sub_2;
+      expect(await maintain(END + 30 * DAY + GRACE)).toEqual({ events: 0, subscriptions: 0 });
+      expect(ledger('sub_2')).toMatchObject({ state: 'active' });
+    });
+
+    it('does nothing while billing is not configured', async () => {
+      await sell();
+      api.mockClear();
+      expect(await maintain(END + GRACE, { ...API_ENV, CREEM_API_KEY: '' })).toEqual({ events: 0, subscriptions: 0 });
+      expect(api).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('startPlanChange (checkout, in-place upgrade, or neither)', () => {
+  const buyer = () => ({ ...t.actor, email: t.user.email });
+  const buy = (plan: 'pro' | 'business', now = NOW, env: Record<string, string | undefined> = API_ENV) => startPlanChange(db, ws(), buyer(), plan, env, api as unknown as typeof fetch, now);
+  const CHECKOUT = { kind: 'checkout', url: 'https://checkout.creem.io/ch_9' };
+  /** A day after the plan lapsed locally: no renewal was ever heard of. */
+  const LATER = END + GRACE + DAY;
+
+  it('opens a new checkout when the workspace has no subscription', async () => {
+    expect(await buy('pro')).toEqual(CHECKOUT);
+    expect(calls()).toEqual(['POST /v1/checkouts']);
+    const body = JSON.parse((api.mock.calls[0]![1] as RequestInit).body as string) as { product_id: string; metadata: Record<string, string> };
+    expect(body).toMatchObject({ product_id: 'prod_pro', metadata: { workspace_id: t.workspace.id, plan_tier: 'pro' } });
     expect(ws().plan).toBe('free'); // granted later, by webhook
   });
 
-  it('upgrades the existing subscription in place instead of creating a second one', async () => {
-    run(checkout('prod_pro'));
-    const paidThrough = ws().plan_expires_at;
-    expect(paidThrough).toBe(NOW + ASSUMED);
-    const fetchMock = vi.fn(async () => Response.json({ id: 'sub_1', object: 'subscription', status: 'active', product: { id: 'prod_biz' } }));
-    const res = await startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, fetchMock as unknown as typeof fetch, NOW + 5000);
-    expect(res).toEqual({ kind: 'upgraded', plan: 'business' });
-    // Creem stated no period: the date already paid for stays, it is never removed.
-    expect(ws().plan_expires_at).toBe(paidThrough);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('https://api.creem.io/v1/subscriptions/sub_1/upgrade');
-    expect(JSON.parse(init.body as string)).toEqual({ product_id: 'prod_biz', update_behavior: 'proration-charge-immediately' });
-    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', billing_subscription_id: 'sub_1' });
-    expect(listAudit(db, t.workspace.id)[0]!.detail).toBe('pro → business (subscription upgrade)');
-    // The confirming webhook for the same subscription is consistent with the applied state.
-    expect(run(subscription('subscription.update', { product: 'prod_biz', at: NOW + 6000 }))).toBe('plan_granted');
+  it('upgrades the running subscription in place and reads the result back from Creem', async () => {
+    await sell();
+    api.mockClear();
+    expect(await buy('business', NOW + 5000)).toEqual({ kind: 'upgraded', plan: 'business' });
+    expect(calls()).toEqual(['POST /v1/subscriptions/sub_1/upgrade', ...lookups('sub_1')]);
+    expect(JSON.parse((api.mock.calls[0]![1] as RequestInit).body as string)).toEqual({ product_id: 'prod_biz', update_behavior: 'proration-charge-immediately' });
+    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', plan_expires_at: END + GRACE, billing_subscription_id: 'sub_1' });
+    expect(audit()[0]).toMatchObject({ actor_type: 'user', actor_label: t.actor.label, detail: 'pro → business (subscription sub_1: active)' });
+    expect(count(db, 'billing_subscriptions')).toBe(1);
+    // The webhook Creem sends for the upgrade agrees.
+    expect(await deliver(event('subscription.update'), NOW + 6000)).toBe('plan_granted');
     expect(ws().plan).toBe('business');
   });
 
-  it('takes the paid-through date from the upgrade response when Creem states one', async () => {
-    run(checkout('prod_pro'));
-    const periodEnd = NOW + 25 * DAY;
-    const fetchMock = vi.fn(async () => Response.json({ id: 'sub_1', status: 'active', product: { id: 'prod_biz' }, current_period_end_date: new Date(periodEnd).toISOString() }));
-    expect(await startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, fetchMock as unknown as typeof fetch, NOW + 5000)).toEqual({ kind: 'upgraded', plan: 'business' });
-    expect(ws()).toMatchObject({ plan: 'business', plan_expires_at: periodEnd + RENEWAL_GRACE_MS });
-    expect(effectivePlan(ws(), periodEnd + RENEWAL_GRACE_MS)).toBe('free');
+  it('leaves the plan untouched when Creem rejects the upgrade', async () => {
+    quiet();
+    await sell();
+    upgradeStatus = 422;
+    await expectCode(() => buy('business', NOW + 5000), 'billing_failed');
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active' });
   });
 
-  it('leaves the plan untouched when Creem rejects or does not confirm the upgrade', async () => {
-    run(checkout('prod_pro'));
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    for (const impl of [async () => new Response('no', { status: 422 }), async () => Response.json({ id: 'sub_1', product: { id: 'prod_pro' } })]) {
-      await expectCode(() => startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, impl as unknown as typeof fetch, NOW + 5000), 'billing_failed');
-    }
-    spy.mockRestore();
-    expect(ws()).toMatchObject({ plan: 'pro', billing_subscription_id: 'sub_1' });
-  });
-
-  it('never overwrites a webhook that was applied while the upgrade call was in flight', async () => {
-    const upgraded = () => Response.json({ id: 'sub_1', object: 'subscription', status: 'active', product: { id: 'prod_biz' } });
-
-    // The subscription is revoked while we wait on Creem: the revocation stands.
-    run(checkout('prod_pro'));
-    const revokedMeanwhile = vi.fn(async () => {
-      run(subscription('subscription.expired', { status: 'expired', at: NOW + 6000 }), NOW + 6000);
-      return upgraded();
-    });
-    expect(await startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, revokedMeanwhile as unknown as typeof fetch, NOW + 5000)).toEqual({ kind: 'pending' });
-    expect(ws()).toMatchObject({ plan: 'free', plan_status: 'expired' });
-    expect(listAudit(db, t.workspace.id).some((a) => a.detail?.includes('subscription upgrade'))).toBe(false);
-
-    // Creem's own confirmation arrives first: already applied, reported as success, audited once.
-    run(subscription('subscription.paid', { at: NOW + 7000 }), NOW + 7000);
-    const confirmedMeanwhile = vi.fn(async () => {
-      run(subscription('subscription.update', { product: 'prod_biz', at: NOW + 9000 }), NOW + 9000);
-      return upgraded();
-    });
-    expect(await startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, confirmedMeanwhile as unknown as typeof fetch, NOW + 8000)).toEqual({ kind: 'upgraded', plan: 'business' });
-    expect(ws()).toMatchObject({ plan: 'business', plan_status: 'active', billing_event_at: NOW + 9000 });
-    expect(listAudit(db, t.workspace.id).filter((a) => a.detail?.startsWith('pro → business')).length).toBe(1);
+  it.each<[string, () => void]>([
+    ['its record does not show the new plan yet', () => (upgradeShows = false)],
+    ['it cannot be asked afterwards', () => (creem.sub_1 = 503)],
+  ])('reports the upgrade as pending when Creem accepted it but %s', async (_label, arrange) => {
+    quiet();
+    await sell();
+    arrange();
+    expect(await buy('business', NOW + 5000)).toEqual({ kind: 'pending' });
+    expect(ws().plan).toBe('pro');
+    // The webhook settles it.
+    creem.sub_1 = { status: 'active', product: 'prod_biz' };
+    expect(await deliver(event('subscription.update'), NOW + 6000)).toBe('plan_granted');
+    expect(ws().plan).toBe('business');
   });
 
   it('refuses a same-tier or lower-tier "upgrade" without calling Creem', async () => {
-    run(checkout('prod_biz'));
-    const fetchMock = vi.fn();
-    await expectCode(() => startPlanChange(db, ws(), buyer(), 'pro', BILLING_ENV, fetchMock as unknown as typeof fetch, NOW), 'invalid_state');
-    await expectCode(() => startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, fetchMock as unknown as typeof fetch, NOW), 'invalid_state');
-    expect(fetchMock).not.toHaveBeenCalled();
+    await sell('sub_1', 'prod_biz');
+    api.mockClear();
+    await expectCode(() => buy('business'), 'invalid_state');
+    await expectCode(() => buy('pro'), 'invalid_state');
+    expect(api).not.toHaveBeenCalled();
   });
 
-  it('treats a cancelled-and-lapsed subscription as gone and starts a fresh checkout', async () => {
-    run(checkout('prod_pro'));
-    run(subscription('subscription.canceled', { status: 'canceled', periodEnd: NOW + DAY, at: NOW + 1000 }));
-    expect(hasLiveSubscription(ws(), NOW + 2000)).toBe(false);
-    const fetchMock = vi.fn(async () => Response.json({ checkout_url: 'https://checkout.creem.io/ch_10' }));
-    expect((await startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, fetchMock as unknown as typeof fetch, NOW + 2 * DAY)).kind).toBe('checkout');
-    // Creem itself said it ended: there is nothing to ask.
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('https://api.creem.io/v1/checkouts');
+  it('sells a new subscription to a workspace whose only one is over, with or without paid time left', async () => {
+    await sell();
+    await change('sub_1', { status: 'canceled' }, NOW + 1000, 'subscription.canceled');
+    api.mockClear();
+    // Cancelled, access until the period end: buying again is allowed, and nothing needs looking up.
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceled' });
+    expect(await buy('business', NOW + 2000)).toEqual(CHECKOUT);
+    expect(await buy('pro', END + DAY)).toEqual(CHECKOUT);
+    expect(calls()).toEqual(['POST /v1/checkouts', 'POST /v1/checkouts']);
   });
 
-  describe('when the plan lapsed locally but no webhook ever said the subscription ended', () => {
-    const LATER = NOW + 45 * DAY;
-    /** Answers the subscription lookup with `remote`, and everything else as Creem would. */
-    const creem = (remote: Record<string, unknown> | number) =>
-      vi.fn(async (url: string) => {
-        if (url.includes('/v1/subscriptions?')) return typeof remote === 'number' ? new Response('no', { status: remote }) : Response.json({ id: 'sub_1', object: 'subscription', ...remote });
-        if (url.endsWith('/upgrade')) return Response.json({ id: 'sub_1', status: 'active', product: { id: 'prod_biz' }, current_period_end_date: new Date(LATER + 20 * DAY).toISOString() });
-        return Response.json({ checkout_url: 'https://checkout.creem.io/ch_11' });
-      });
-    const urls = (mock: ReturnType<typeof creem>) => mock.mock.calls.map((c) => (c as unknown as [string])[0].replace('https://api.creem.io', ''));
-    const change = (plan: 'pro' | 'business', mock: ReturnType<typeof creem>) => startPlanChange(db, ws(), buyer(), plan, BILLING_ENV, mock as unknown as typeof fetch, LATER);
-
-    beforeEach(() => {
-      run(checkout('prod_pro'));
-      expect(effectivePlan(ws(), LATER)).toBe('free');
+  describe('when the plan lapsed locally but nothing said the subscription ended', () => {
+    beforeEach(async () => {
+      await sell();
+      api.mockClear();
       expect(hasLiveSubscription(ws(), LATER)).toBe(false);
     });
 
     it('restores the plan instead of selling a second subscription when Creem says it is still running', async () => {
-      const mock = creem({ status: 'active', product: { id: 'prod_pro' }, current_period_end_date: new Date(LATER + 20 * DAY).toISOString() });
-      expect(await change('pro', mock)).toEqual({ kind: 'reconciled', plan: 'pro' });
-      expect(urls(mock)).toEqual(['/v1/subscriptions?subscription_id=sub_1']);
-      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: LATER + 20 * DAY + RENEWAL_GRACE_MS, billing_subscription_id: 'sub_1' });
-      expect(listAudit(db, t.workspace.id)[0]).toMatchObject({ actor_type: 'system', detail: 'free → pro (subscription sub_1 confirmed with Creem)' });
+      creem.sub_1 = { status: 'active', periodEnd: END + 30 * DAY };
+      expect(await buy('pro', LATER)).toEqual({ kind: 'reconciled', plan: 'pro' });
+      expect(calls()).toEqual(lookups('sub_1'));
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + 30 * DAY + GRACE });
+      expect(audit()[0]).toMatchObject({ actor_type: 'user', detail: 'free → pro (subscription sub_1: active)' });
     });
 
     it('upgrades that same subscription when a higher plan was asked for', async () => {
-      const mock = creem({ status: 'active', product: 'prod_pro', current_period_end_date: new Date(LATER + 20 * DAY).toISOString() });
-      expect(await change('business', mock)).toEqual({ kind: 'upgraded', plan: 'business' });
-      expect(urls(mock)).toEqual(['/v1/subscriptions?subscription_id=sub_1', '/v1/subscriptions/sub_1/upgrade']);
+      creem.sub_1 = { status: 'active', periodEnd: END + 30 * DAY };
+      expect(await buy('business', LATER)).toEqual({ kind: 'upgraded', plan: 'business' });
+      expect(calls()).toEqual([...lookups('sub_1'), 'POST /v1/subscriptions/sub_1/upgrade', ...lookups('sub_1')]);
       expect(ws()).toMatchObject({ plan: 'business', billing_subscription_id: 'sub_1' });
     });
 
-    it('restores a subscription that is winding down only until the date it ends', async () => {
-      const mock = creem({ status: 'scheduled_cancel', product: { id: 'prod_biz' }, current_period_end_date: new Date(LATER + 3 * DAY).toISOString() });
-      expect(await change('pro', mock)).toEqual({ kind: 'reconciled', plan: 'business' });
-      expect(ws()).toMatchObject({ plan: 'business', plan_status: 'canceling', plan_expires_at: LATER + 3 * DAY });
+    it('restores a subscription that is ending only until the date it ends', async () => {
+      creem.sub_1 = { status: 'scheduled_cancel', periodEnd: LATER + 5 * DAY };
+      expect(await buy('pro', LATER)).toEqual({ kind: 'reconciled', plan: 'pro' });
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'canceling', plan_expires_at: LATER + 5 * DAY });
     });
 
-    it('treats a running subscription without a usable period as paid for a few more days', async () => {
-      const mock = creem({ status: 'active', product: { id: 'prod_pro' } });
-      expect(await change('pro', mock)).toEqual({ kind: 'reconciled', plan: 'pro' });
-      expect(ws().plan_expires_at).toBe(LATER + RENEWAL_GRACE_MS);
+    it.each<[string, Remote]>([
+      ['overdue, with Creem still retrying the payment', { status: 'past_due' }],
+      ['shown as active although its period is long over', { status: 'active' }],
+      ['paused', { status: 'paused' }],
+      ['in a state QuoteSign does not know', { status: 'unpaid' }],
+      ['active without any period', { status: 'active', periodEnd: null }],
+    ])('sells nothing, and cancels nothing, while the old subscription is %s', async (_label, remote) => {
+      creem.sub_1 = remote;
+      await expectCode(() => buy('pro', LATER), 'billing_recover');
+      await expectCode(() => buy('business', LATER + 1000), 'billing_recover');
+      // Asked, and nothing else: no checkout, no cancellation, no change of any kind at Creem.
+      expect(calls()).toEqual(lookups('sub_1', 'sub_1'));
+      expect(ws()).toMatchObject({ plan: 'free', billing_subscription_id: 'sub_1' });
+      // Clicking again does not buy time either.
+      expect(effectivePlan(ws(), LATER + 1000)).toBe('free');
     });
 
-    it.each([
-      ['has been cancelled', { status: 'canceled', product: { id: 'prod_pro' } }],
-      ['is unknown to Creem', 404],
-    ])('opens a new checkout when the old subscription %s', async (_label, remote) => {
-      const mock = creem(remote as Record<string, unknown> | number);
-      expect(await change('business', mock)).toEqual({ kind: 'checkout', url: 'https://checkout.creem.io/ch_11' });
-      expect(urls(mock)).toEqual(['/v1/subscriptions?subscription_id=sub_1', '/v1/checkouts']);
-      expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled', plan_expires_at: null, billing_event_at: LATER });
-      expect(ledger()).toMatchObject({ state: 'canceled', event_at: LATER });
-      // The next purchase does not ask again.
-      const next = creem(404);
-      await change('pro', next);
-      expect(urls(next)).toEqual(['/v1/checkouts']);
+    it('lets a payment that came through meanwhile stand', async () => {
+      // The lookup sees "past due"; the renewal is recorded while the answer is on its way.
+      creem.sub_1 = { status: 'past_due' };
+      const slow = vi.fn(async (url: string, init?: RequestInit) => {
+        const res = await api(url, init);
+        if (slow.mock.calls.length === 1) {
+          creem.sub_1 = { status: 'active', periodEnd: END + 30 * DAY };
+          await deliver(event('subscription.paid'), LATER + 500);
+        }
+        return res;
+      });
+      expect(await startPlanChange(db, ws(), buyer(), 'pro', API_ENV, slow as unknown as typeof fetch, LATER)).toEqual({ kind: 'reconciled', plan: 'pro' });
+      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: END + 30 * DAY + GRACE });
+      expect(calls().every((c) => c.startsWith('GET '))).toBe(true);
     });
 
-    it.each([
-      ['is past due and may still be charged', { status: 'past_due', product: { id: 'prod_pro' } }],
-      ['has expired but may still be retried', { status: 'expired', product: { id: 'prod_pro' } }],
-      ['is paused', { status: 'paused', product: { id: 'prod_pro' } }],
-      ['is winding down and already past its end', { status: 'scheduled_cancel', product: { id: 'prod_pro' }, current_period_end_date: new Date(NOW).toISOString() }],
-    ])('cancels the old subscription first when it %s', async (_label, remote) => {
-      const mock = creem(remote);
-      expect(await change('business', mock)).toEqual({ kind: 'checkout', url: 'https://checkout.creem.io/ch_11' });
-      expect(urls(mock)).toEqual(['/v1/subscriptions?subscription_id=sub_1', '/v1/subscriptions/sub_1/cancel', '/v1/checkouts']);
+    it.each<[string, Remote | undefined]>([
+      ['cancelled', { status: 'canceled', periodEnd: END }],
+      ['unknown to Creem', undefined],
+    ])('records it as over and opens a checkout when it is %s', async (_label, remote) => {
+      if (remote) creem.sub_1 = remote;
+      else delete creem.sub_1;
+      expect(await buy('pro', LATER)).toEqual(CHECKOUT);
+      expect(calls()).toEqual([...lookups('sub_1'), 'POST /v1/checkouts']);
       expect(ws()).toMatchObject({ plan: 'free', plan_status: 'canceled' });
       expect(ledger()).toMatchObject({ state: 'canceled' });
-      expect(listAudit(db, t.workspace.id)[0]!.detail).toBe(`subscription sub_1 (${remote.status}) cancelled at Creem before a new purchase`);
-      // Its payment recovering afterwards (it was cancelled, so this is a stale event) changes nothing,
-      // and the new subscription takes over without anything left to cancel.
-      expect(run(subscription('subscription.paid', { at: LATER - 1000 }), LATER + 1000)).toBe('ignored_out_of_order');
-      expect(run(secondCheckout('prod_biz', LATER + 2000), LATER + 2000)).toBe('plan_granted');
-      expect(ledger()).toMatchObject({ state: 'canceled' });
-      expect(await sweep(creemApi({ sub_1: 'canceled', sub_2: 'active' }), LATER + 3000)).toBe(0);
+      // Next time there is nothing left to ask.
+      api.mockClear();
+      expect(await buy('pro', LATER + 1000)).toEqual(CHECKOUT);
+      expect(calls()).toEqual(['POST /v1/checkouts']);
     });
 
-    it('sells nothing when the old subscription can still charge and Creem does not confirm its cancellation', async () => {
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const mock = vi.fn(async (url: string) => (url.includes('/v1/subscriptions?') ? Response.json({ id: 'sub_1', status: 'past_due', product: { id: 'prod_pro' } }) : new Response('down', { status: 503 })));
-      await expectCode(() => startPlanChange(db, ws(), buyer(), 'business', BILLING_ENV, mock as unknown as typeof fetch, LATER), 'billing_failed');
-      spy.mockRestore();
-      expect(urls(mock as unknown as ReturnType<typeof creem>)).toEqual(['/v1/subscriptions?subscription_id=sub_1', '/v1/subscriptions/sub_1/cancel']);
-      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', billing_subscription_id: 'sub_1' });
+    it('sells nothing while Creem cannot be reached', async () => {
+      quiet();
+      creem.sub_1 = 500;
+      await expectCode(() => buy('pro', LATER), 'billing_failed');
+      expect(calls()).toEqual(lookups('sub_1'));
+      expect(ledger()).toMatchObject({ state: 'active' });
     });
 
-    it('asks Creem about a subscription that expired or was paused, too, before selling another', async () => {
-      run(subscription('subscription.expired', { status: 'expired', at: NOW + 31 * DAY }), NOW + 31 * DAY);
-      expect(ws()).toMatchObject({ plan: 'free', plan_status: 'expired' });
-      // The retried payment went through in the meantime; its webhook is still on the way.
-      const mock = creem({ status: 'active', product: { id: 'prod_pro' }, current_period_end_date: new Date(LATER + 20 * DAY).toISOString() });
-      expect(await change('pro', mock)).toEqual({ kind: 'reconciled', plan: 'pro' });
-      expect(urls(mock)).toEqual(['/v1/subscriptions?subscription_id=sub_1']);
-      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', billing_subscription_id: 'sub_1' });
+    it('asks about every subscription of the workspace that is not over', async () => {
+      quiet();
+      creem.sub_2 = { status: 'active', product: 'prod_pro', periodEnd: END };
+      await deliver(event('subscription.paid', { sub: 'sub_2' }), NOW + 1000);
+      api.mockClear();
+      creem.sub_1 = { status: 'canceled', periodEnd: END };
+      creem.sub_2 = { status: 'paused' };
+      await expectCode(() => buy('pro', LATER), 'billing_recover');
+      expect(calls().sort()).toEqual(lookups('sub_1', 'sub_2'));
     });
+  });
 
-    it('is not undone by an older webhook that arrives after Creem confirmed the subscription', async () => {
-      const mock = creem({ status: 'active', product: { id: 'prod_pro' }, current_period_end_date: new Date(LATER + 20 * DAY).toISOString() });
-      expect(await change('pro', mock)).toEqual({ kind: 'reconciled', plan: 'pro' });
-      expect(ws()).toMatchObject({ billing_event_at: LATER });
-      expect(ledger()).toMatchObject({ state: 'active', event_at: LATER, period_end: LATER + 20 * DAY });
-      // An expiry notice from a week earlier, delayed until now.
-      expect(run(subscription('subscription.expired', { status: 'expired', at: LATER - 7 * DAY }), LATER + 1000)).toBe('ignored_out_of_order');
-      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', plan_expires_at: LATER + 20 * DAY + RENEWAL_GRACE_MS });
-      // One that really happened afterwards still applies.
-      expect(run(subscription('subscription.expired', { status: 'expired', at: LATER + 2 * DAY }), LATER + 2 * DAY)).toBe('plan_revoked');
-    });
-
-    it.each([
-      ['Creem cannot be reached', 503],
-      ['Creem answers without a status', {}],
-      ['the subscription runs for a product this installation does not know', { status: 'active', product: { id: 'prod_legacy' } }],
-    ])('sells nothing while %s', async (_label, remote) => {
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const mock = creem(remote as Record<string, unknown> | number);
-      await expectCode(() => change('business', mock), 'billing_failed');
-      spy.mockRestore();
-      expect(urls(mock)).toEqual(['/v1/subscriptions?subscription_id=sub_1']);
-      expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active', billing_subscription_id: 'sub_1' });
-    });
-
-    it('lets a webhook that arrives during the lookup stand', async () => {
-      const mock = vi.fn(async (url: string) => {
-        if (!url.includes('/v1/subscriptions?')) return Response.json({ checkout_url: 'https://checkout.creem.io/ch_12' });
-        run(subscription('subscription.expired', { status: 'expired', at: LATER + 1 }), LATER + 1);
-        return Response.json({ id: 'sub_1', status: 'active', product: { id: 'prod_pro' }, current_period_end_date: new Date(LATER + 20 * DAY).toISOString() });
-      });
-      // Creem said "running" a moment before a webhook said "expired": nothing is sold on that; the customer tries again.
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      await expectCode(() => startPlanChange(db, ws(), buyer(), 'pro', BILLING_ENV, mock as unknown as typeof fetch, LATER), 'billing_failed');
-      spy.mockRestore();
-      expect(mock).toHaveBeenCalledTimes(1);
-      expect(ws()).toMatchObject({ plan: 'free', plan_status: 'expired' });
-      expect(ledger()).toMatchObject({ state: 'expired', event_at: LATER + 1 });
-    });
+  it('handles a payment whose webhook is still waiting instead of selling the same thing twice', async () => {
+    quiet();
+    creem.sub_1 = 503;
+    await expectCode(() => deliver(event('checkout.completed')), 'billing_failed');
+    // The customer is back on the billing page, sees Free and clicks again.
+    creem.sub_1 = { status: 'active' };
+    api.mockClear();
+    expect(await buy('pro', NOW + 60_000)).toEqual({ kind: 'reconciled', plan: 'pro' });
+    expect(calls()).toEqual(lookups('sub_1'));
+    expect(ws()).toMatchObject({ plan: 'pro', plan_status: 'active' });
   });
 
   it('refuses to start a checkout that the webhook could never complete', async () => {
-    const fetchMock = vi.fn();
-    for (const broken of [{ ...BILLING_ENV, CREEM_WEBHOOK_SECRET: '' }, { ...BILLING_ENV, CREEM_WEBHOOK_SECRET: 'replace-with-your-creem-webhook-secret' }, { ...BILLING_ENV, CREEM_PRODUCT_BUSINESS: 'prod_pro' }]) {
-      await expectCode(() => startPlanChange(db, ws(), buyer(), 'pro', broken, fetchMock as unknown as typeof fetch, NOW), 'billing_not_configured');
+    for (const broken of [{ ...API_ENV, CREEM_WEBHOOK_SECRET: '' }, { ...API_ENV, CREEM_WEBHOOK_SECRET: 'replace-with-your-creem-webhook-secret' }, { ...API_ENV, CREEM_PRODUCT_BUSINESS: 'prod_pro' }]) {
+      await expectCode(() => buy('pro', NOW, broken), 'billing_not_configured');
     }
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('reports billing_not_configured without an API key', async () => {
-    await expectCode(() => startPlanChange(db, ws(), buyer(), 'pro', ENV, vi.fn() as unknown as typeof fetch, NOW), 'billing_not_configured');
+    await expectCode(() => buy('pro', NOW, { ...API_ENV, CREEM_API_KEY: undefined }), 'billing_not_configured');
+    expect(api).not.toHaveBeenCalled();
   });
 });
 
 describe('POST /api/webhooks/billing', () => {
-  const SECRET = 'test-webhook-secret';
+  const SECRET = API_ENV.CREEM_WEBHOOK_SECRET;
 
   beforeEach(() => {
     setDbForTests(db);
-    vi.stubEnv('BILLING_PROVIDER', 'creem');
-    vi.stubEnv('CREEM_WEBHOOK_SECRET', SECRET);
-    vi.stubEnv('CREEM_PRODUCT_PRO', 'prod_pro');
-    vi.stubEnv('CREEM_PRODUCT_BUSINESS', 'prod_biz');
-    // The route reads the real clock, and a payment only counts while its period lasts.
+    for (const [k, v] of Object.entries(API_ENV)) vi.stubEnv(k, v);
+    vi.stubGlobal('fetch', api);
+    // The route reads the real clock.
     vi.useFakeTimers({ now: NOW + 60_000, toFake: ['Date'] });
+    creem.sub_1 = { status: 'active', product: 'prod_biz' };
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -996,45 +858,31 @@ describe('POST /api/webhooks/billing', () => {
   }
 
   it('accepts a correctly signed event and upgrades the plan', async () => {
-    const res = await send(JSON.stringify(checkout('prod_biz')));
+    const res = await send(JSON.stringify(event('checkout.completed')));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ received: true, outcome: 'plan_granted' });
-    expect(ws().plan).toBe('business');
+    expect(ws()).toMatchObject({ plan: 'business', plan_expires_at: END + GRACE });
+    expect(ledger()).toMatchObject({ event_at: NOW + 60_000 });
   });
 
-  it('starts cancelling a subscription the checkout just replaced, without holding up or failing the webhook', async () => {
-    vi.stubEnv('CREEM_API_KEY', 'creem_live_key');
-    const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const api = creemApi({ sub_1: 'active', sub_2: 'active' });
-    const slow = vi.fn(async (url: string, init?: RequestInit) => {
-      await gate;
-      return api(url, init);
-    });
-    vi.stubGlobal('fetch', slow);
-    await send(JSON.stringify(checkout('prod_pro')));
-    expect(slow).not.toHaveBeenCalled();
-    // Creem is slow to answer; the webhook is acknowledged regardless.
-    const res = await send(JSON.stringify(secondCheckout()));
-    expect(await res.json()).toEqual({ received: true, outcome: 'plan_granted' });
-    expect(ledger('sub_1')).toMatchObject({ state: 'superseded', cancel_requested_at: null });
-    release();
-    await settled();
-    expect(calls(api)).toEqual(['GET /v1/subscriptions?subscription_id=sub_2', 'GET /v1/subscriptions?subscription_id=sub_1', 'POST /v1/subscriptions/sub_1/cancel']);
-    expect(ledger('sub_1')).toMatchObject({ state: 'superseded', cancel_requested_at: NOW + 60_000 });
-
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new Error('ECONNRESET'))));
-    const third = await send(JSON.stringify(secondCheckout('prod_pro', NOW + 2000, 'sub_3')));
-    expect(third.status).toBe(200);
-    await settled();
-    expect(ledger('sub_2')).toMatchObject({ state: 'superseded', cancel_requested_at: null });
-    spy.mockRestore();
+  it('answers 503 while Creem cannot be asked, so that the event is sent again, and handles it then', async () => {
+    quiet();
+    creem.sub_1 = 502;
+    const body = JSON.stringify(event('checkout.completed'));
+    const res = await send(body);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'billing_failed' });
+    expect(ws().plan).toBe('free');
+    expect(count(db, 'billing_events', `outcome = 'pending'`)).toBe(1);
+    creem.sub_1 = { status: 'active' };
+    const again = await send(body);
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ received: true, outcome: 'plan_granted' });
+    expect(ws().plan).toBe('pro');
   });
 
   it('answers a redelivery with 200 and outcome "duplicate"', async () => {
-    const body = JSON.stringify(checkout('prod_pro'));
+    const body = JSON.stringify(event('checkout.completed'));
     await send(body);
     const res = await send(body);
     expect(res.status).toBe(200);
@@ -1042,22 +890,23 @@ describe('POST /api/webhooks/billing', () => {
     expect(count(db, 'billing_events')).toBe(1);
   });
 
-  it('rejects a missing, wrong or body-mismatched signature with 401', async () => {
-    const body = JSON.stringify(checkout('prod_biz'));
+  it('rejects a missing, wrong or body-mismatched signature with 401, before asking Creem anything', async () => {
+    const body = JSON.stringify(event('checkout.completed'));
     expect((await send(body, null)).status).toBe(401);
     expect((await send(body, 'a'.repeat(64))).status).toBe(401);
-    expect((await send(body.replace('prod_biz', 'prod_pro'), signCreemPayload(body, SECRET))).status).toBe(401);
+    expect((await send(body.replace('sub_1', 'sub_2'), signCreemPayload(body, SECRET))).status).toBe(401);
     expect((await send(body, signCreemPayload(body, 'attacker-secret'))).status).toBe(401);
     expect(ws().plan).toBe('free');
     expect(count(db, 'billing_events')).toBe(0);
+    expect(api).not.toHaveBeenCalled();
   });
 
   it('returns 503 when the webhook secret or provider is not configured', async () => {
     vi.stubEnv('CREEM_WEBHOOK_SECRET', '');
-    expect((await send(JSON.stringify(checkout()), signCreemPayload('x', ''))).status).toBe(503);
+    expect((await send(JSON.stringify(event('checkout.completed')), signCreemPayload('x', ''))).status).toBe(503);
     vi.stubEnv('CREEM_WEBHOOK_SECRET', SECRET);
     vi.stubEnv('BILLING_PROVIDER', '');
-    expect((await send(JSON.stringify(checkout()))).status).toBe(503);
+    expect((await send(JSON.stringify(event('checkout.completed')))).status).toBe(503);
   });
 
   it('returns 400 for signed but malformed payloads', async () => {
@@ -1067,11 +916,11 @@ describe('POST /api/webhooks/billing', () => {
   });
 
   it('acknowledges ignored events with 200 so Creem stops retrying', async () => {
-    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const res = await send(JSON.stringify(checkout('prod_unknown')));
+    quiet();
+    creem.sub_1 = { status: 'active', product: 'prod_unknown' };
+    const res = await send(JSON.stringify(event('checkout.completed')));
     expect(res.status).toBe(200);
     expect((await res.json()).outcome).toBe('ignored_unknown_product');
-    spy.mockRestore();
   });
 
   it('rejects oversized bodies with 413', async () => {

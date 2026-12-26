@@ -37,6 +37,8 @@ const errors: Record<ErrorCode, string> = {
   invalid_state: 'This action is not available in the current state.',
   billing_not_configured: 'Online payments are not configured yet. Please contact support.',
   billing_failed: 'We could not start the checkout. Please try again in a moment.',
+  billing_recover:
+    'Your previous subscription is not over yet: a payment is overdue or it is paused. Update the payment method or cancel it under “Manage subscription”, then try again. Nothing was charged.',
   color_invalid: 'Enter a colour as a 6-digit hex code, e.g. #2563eb.',
   logo_invalid: 'The logo must be a valid PNG or JPG, no larger than 1 MB and 2000 × 2000 pixels.',
   unknown: 'Something went wrong. Please try again.',
@@ -273,6 +275,7 @@ export const en = {
         replaced: 'a newer email replaced it',
         not_signed: 'the quote is not signed',
         upgrade: 'it was still waiting when the server was upgraded; send the quote again',
+        other: 'no longer applicable',
       },
       previousRecipient: 'previous client',
       revisionNo: 'Revision',
@@ -361,6 +364,8 @@ export const en = {
     manage: 'Manage subscription',
     manageHint: 'Update your payment method, download invoices or cancel in the customer portal.',
     notConfigured: 'Online payments are not configured on this server yet.',
+    duplicateTitle: 'You are paying for more than one subscription',
+    duplicateHint: 'Your workspace runs on the subscription shown above. These are also active and are still being charged. Cancel the one you do not want in the customer portal, or write to us for a refund:',
     legal: 'By subscribing you agree to our',
   },
   settings: {

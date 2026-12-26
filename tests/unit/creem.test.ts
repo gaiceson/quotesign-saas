@@ -3,7 +3,6 @@ import {
   billingConfigured,
   billingPortalUrl,
   buildCheckoutPayload,
-  cancelSubscription,
   createCheckout,
   creemApiBase,
   creemWebhookSecret,
@@ -185,12 +184,21 @@ describe('subscriptions', () => {
 
   it('looks a subscription up by id', async () => {
     const fetchMock = vi.fn(async () => Response.json({ id: 'sub_1', status: 'scheduled_cancel', product: { id: 'prod_pro' }, last_transaction: { period_end: END } }));
-    expect(await fetchSubscription('sub 1', ENV, asFetch(fetchMock))).toEqual({ status: 'scheduled_cancel', productId: 'prod_pro', periodEnd: END });
+    expect(await fetchSubscription('sub 1', ENV, asFetch(fetchMock))).toEqual({ status: 'scheduled_cancel', productId: 'prod_pro', periodEnd: END, workspaceId: null, customerId: null });
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('https://api.creem.io/v1/subscriptions?subscription_id=sub%201');
     expect(init.method).toBe('GET');
     expect((init.headers as Record<string, string>)['x-api-key']).toBe('creem_live_key');
     expect(await fetchSubscription('sub_1', ENV, asFetch(vi.fn(async () => Response.json({ status: 'active', product: 'prod_biz' }))))).toMatchObject({ status: 'active', productId: 'prod_biz' });
+  });
+
+  it('reports the workspace and customer a subscription belongs to', async () => {
+    const full = { status: 'active', product: { id: 'prod_pro' }, customer: { id: 'cust_1', email: 'x@example.com' }, metadata: { workspace_id: 'ws_1', plan_tier: 'pro' } };
+    expect(await fetchSubscription('sub_1', ENV, asFetch(vi.fn(async () => Response.json(full))))).toMatchObject({ workspaceId: 'ws_1', customerId: 'cust_1' });
+    expect(await fetchSubscription('sub_1', ENV, asFetch(vi.fn(async () => Response.json({ ...full, customer: 'cust_2', metadata: null }))))).toMatchObject({ workspaceId: null, customerId: 'cust_2' });
+    for (const metadata of [{ workspace_id: 7 }, { workspace_id: '' }, 'ws_1', ['ws_1']]) {
+      expect(await fetchSubscription('sub_1', ENV, asFetch(vi.fn(async () => Response.json({ ...full, metadata }))))).toMatchObject({ workspaceId: null });
+    }
   });
 
   it('tells "Creem does not know it" apart from "Creem could not be asked"', async () => {
@@ -202,24 +210,6 @@ describe('subscriptions', () => {
     spy.mockRestore();
     const never = vi.fn();
     await expectCode(() => fetchSubscription('sub_1', { ...ENV, CREEM_API_KEY: undefined }, asFetch(never)), 'billing_not_configured');
-    expect(never).not.toHaveBeenCalled();
-  });
-
-  it('cancels immediately and reports whether Creem confirmed it', async () => {
-    const fetchMock = vi.fn(async () => Response.json({ id: 'sub_1', status: 'canceled' }));
-    expect(await cancelSubscription('sub_1', ENV, asFetch(fetchMock))).toBe(true);
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('https://api.creem.io/v1/subscriptions/sub_1/cancel');
-    expect(init.method).toBe('POST');
-    expect(JSON.parse(init.body as string)).toEqual({ mode: 'immediate' });
-    // Already gone at Creem counts as cancelled; anything else is tried again later.
-    expect(await cancelSubscription('sub_1', ENV, asFetch(vi.fn(async () => new Response('gone', { status: 404 }))))).toBe(true);
-    const spy = quiet();
-    expect(await cancelSubscription('sub_1', ENV, asFetch(vi.fn(async () => new Response('down', { status: 500 }))))).toBe(false);
-    expect(await cancelSubscription('sub_1', ENV, asFetch(vi.fn(async () => Promise.reject(new Error('timeout')))))).toBe(false);
-    spy.mockRestore();
-    const never = vi.fn();
-    expect(await cancelSubscription('sub_1', { ...ENV, CREEM_WEBHOOK_SECRET: undefined }, asFetch(never))).toBe(false);
     expect(never).not.toHaveBeenCalled();
   });
 });

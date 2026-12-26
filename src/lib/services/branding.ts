@@ -44,9 +44,8 @@ export async function updateBranding(
   const color = input.color.trim();
   if (color && !COLOR_RE.test(color)) throw new AppError('color_invalid');
 
-  let logoKey = workspace.brand_logo_key;
-  let logoMime = workspace.brand_logo_mime;
-  let stale: string | null = null;
+  // null: the logo is left as it is.
+  let logo: { key: string | null; mime: string | null } | null = null;
   if (input.logo && input.logo.byteLength > 0) {
     if (input.logo.byteLength > MAX_LOGO_BYTES) throw new AppError('logo_invalid');
     const mime = detectFileType(input.logo);
@@ -55,21 +54,28 @@ export async function updateBranding(
     const image = mime === 'image/png' ? inspectPng(input.logo, LOGO_LIMITS) : mime === 'image/jpeg' ? inspectJpeg(input.logo, LOGO_LIMITS) : null;
     if ((mime !== 'image/png' && mime !== 'image/jpeg') || !image) throw new AppError('logo_invalid');
     if (!(await decodesFully(input.logo, LOGO_LIMITS.maxDimension ** 2))) throw new AppError('logo_invalid');
-    stale = logoKey;
-    logoKey = storageKey(workspace.id, newId());
-    logoMime = mime;
-    saveFile(logoKey, input.logo);
+    logo = { key: storageKey(workspace.id, newId()), mime };
+    saveFile(logo.key!, input.logo);
   } else if (input.removeLogo) {
-    stale = logoKey;
-    logoKey = null;
-    logoMime = null;
+    logo = { key: null, mime: null };
   }
 
-  db.transaction(() => {
-    db.prepare('UPDATE workspaces SET brand_color = ?, brand_logo_key = ?, brand_logo_mime = ? WHERE id = ?').run(color ? color.toLowerCase() : null, logoKey, logoMime, workspace.id);
-    logAudit(db, { workspaceId: workspace.id, actor, action: 'workspace.branding_updated', entityType: 'workspace', entityId: workspace.id });
-  })();
-  if (stale) deleteFile(stale);
+  // The file that goes is the one the database points to when the change is made, not the one this
+  // request started with: two uploads at once must not leave a file nothing refers to.
+  let displaced: string | null = null;
+  try {
+    db.transaction(() => {
+      const current = db.prepare('SELECT brand_logo_key AS key, brand_logo_mime AS mime FROM workspaces WHERE id = ?').get(workspace.id) as { key: string | null; mime: string | null };
+      const next = logo ?? current;
+      displaced = logo && current.key !== logo.key ? current.key : null;
+      db.prepare('UPDATE workspaces SET brand_color = ?, brand_logo_key = ?, brand_logo_mime = ? WHERE id = ?').run(color ? color.toLowerCase() : null, next.key, next.mime, workspace.id);
+      logAudit(db, { workspaceId: workspace.id, actor, action: 'workspace.branding_updated', entityType: 'workspace', entityId: workspace.id });
+    }).immediate();
+  } catch (e) {
+    if (logo?.key) deleteFile(logo.key);
+    throw e;
+  }
+  if (displaced) deleteFile(displaced);
 }
 
 export interface Branding {

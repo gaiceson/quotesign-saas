@@ -104,7 +104,7 @@ async function upgrade(page: Page, request: APIRequestContext, plan: keyof typeo
       status: 'completed',
       product: { id: PRODUCTS[plan], object: 'product' },
       customer: { id: `cust_${id}`, object: 'customer', email: 'owner@example.com' },
-      subscription: { id: `sub_${id}`, object: 'subscription', product: PRODUCTS[plan], metadata },
+      subscription: { id: `sub_${plan}_${id}`, object: 'subscription', product: PRODUCTS[plan], metadata },
       metadata,
     },
   });
@@ -635,7 +635,7 @@ test.describe('plans and billing', () => {
     await expect(legal.getByRole('link', { name: 'Refund Policy' })).toHaveAttribute('href', '/refund');
     await expect(page.getByRole('button', { name: 'Upgrade to Business' })).toBeEnabled();
 
-    // The Creem API is unreachable in E2E: checkout must fail gracefully, not crash.
+    // Creem cannot create a checkout in E2E: that must fail gracefully, not crash.
     await page.getByRole('button', { name: 'Upgrade to Pro' }).click();
     await expect(page.getByTestId('flash-error')).toHaveText('We could not start the checkout. Please try again in a moment.');
     await expect(page.getByTestId('current-plan')).toHaveText('Free');
@@ -655,6 +655,20 @@ test.describe('plans and billing', () => {
     await expect(page.getByTestId('addons-locked')).toBeVisible();
     await page.goto('/dashboard/settings');
     await expect(page.getByTestId('branding-form')).toBeVisible();
+
+    // A second subscription is paid for the same workspace: it runs on the higher plan, nothing is
+    // cancelled behind the customer's back, and the billing page says that two are being charged.
+    await page.goto('/dashboard/billing');
+    await expect(page.getByTestId('duplicate-subscriptions')).toHaveCount(0);
+    await upgrade(page, request, 'business');
+    await page.goto('/dashboard/billing');
+    await expect(page.getByTestId('current-plan')).toHaveText('Business');
+    const duplicates = page.getByTestId('duplicate-subscriptions');
+    await expect(duplicates).toContainText('You are paying for more than one subscription');
+    await expect(duplicates.getByRole('listitem')).toHaveCount(1);
+    await expect(duplicates.getByRole('listitem')).toContainText('Pro');
+    await page.goto('/dashboard/audit');
+    await expect(page.getByText(/also paying for sub_pro_\S+ \(pro\) while running on subscription sub_business_/)).toBeVisible();
   });
 
   test('billing webhook rejects unsigned and wrongly signed requests', async ({ request }) => {

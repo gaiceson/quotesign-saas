@@ -8,9 +8,16 @@ export const CLIENT_LINK_PLACEHOLDER = '{{client_link}}';
 /** Client magic links (`/q/<id>.<signature>`) as they appear in text. */
 export const CLIENT_LINK_RE = /\/q\/[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g;
 
+function hasColumn(db: Database.Database, table: string, column: string): boolean {
+  return (db.pragma(`table_info(${table})`) as { name: string }[]).some((c) => c.name === column);
+}
+
 function addColumn(db: Database.Database, table: string, column: string, definition: string): void {
-  const exists = (db.pragma(`table_info(${table})`) as { name: string }[]).some((c) => c.name === column);
-  if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  if (!hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+function dropColumn(db: Database.Database, table: string, column: string): void {
+  if (hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
 }
 
 /**
@@ -230,15 +237,17 @@ export const MIGRATIONS: Migration[] = [
     db.exec('CREATE INDEX IF NOT EXISTS idx_outbox_quote ON email_outbox(quote_id, template, id)');
 
     // A subscription pays for one workspace. Where several claim the same one, it stays with the
-    // workspace that is actually running on it (a paid, running plan first, then the most recent
-    // billing event); the others fall back to Free, and their audit log says why.
+    // workspace that is actually running on it (a paid, running plan that has not run out first, then
+    // the most recent billing event); the others fall back to Free, and their audit log says why.
     const claims = db
       .prepare(
         `SELECT id, plan, plan_status, billing_subscription_id AS sub FROM workspaces
          WHERE billing_subscription_id IN (SELECT billing_subscription_id FROM workspaces WHERE billing_subscription_id IS NOT NULL GROUP BY 1 HAVING COUNT(*) > 1)
-         ORDER BY billing_subscription_id, (plan <> 'free' AND plan_status IN ('active','canceling')) DESC, billing_event_at DESC, rowid`,
+         ORDER BY billing_subscription_id,
+                  (plan <> 'free' AND plan_status IN ('active','canceling') AND (plan_expires_at IS NULL OR plan_expires_at > ?)) DESC,
+                  (plan <> 'free' AND plan_status IN ('active','canceling')) DESC, billing_event_at DESC, rowid`,
       )
-      .all() as { id: string; plan: string; plan_status: string; sub: string }[];
+      .all(now) as { id: string; plan: string; plan_status: string; sub: string }[];
     const release = db.prepare(`UPDATE workspaces SET billing_subscription_id = NULL, plan = 'free', plan_status = 'none', plan_expires_at = NULL WHERE id = ?`);
     let owner = '';
     let owned = '';
@@ -301,5 +310,76 @@ export const MIGRATIONS: Migration[] = [
     db.exec(`UPDATE email_outbox SET status = 'canceled', error = 'upgrade' WHERE status IN ('queued','failed') AND quote_id IS NOT NULL`);
     hideUnattributedRevisions(db);
     endOpenEndedPlans(db);
+  },
+
+  // 5 ── plans are worked out from the subscription ledger; first-release links and states that cannot be trusted
+  (db) => {
+    const now = Date.now();
+    // Each subscription records the plan it gives and until when. Until Creem is asked about it again,
+    // that is what its workspace has today.
+    addColumn(db, 'billing_subscriptions', 'plan', 'TEXT');
+    addColumn(db, 'billing_subscriptions', 'paid_through', 'INTEGER');
+    db.exec(`
+      UPDATE billing_subscriptions SET
+        plan = (SELECT w.plan FROM workspaces w WHERE w.billing_subscription_id = billing_subscriptions.id AND w.plan IN ('pro','business')),
+        paid_through = (SELECT w.plan_expires_at FROM workspaces w WHERE w.billing_subscription_id = billing_subscriptions.id AND w.plan IN ('pro','business'))
+       WHERE plan IS NULL;
+      -- QuoteSign no longer cancels subscriptions at Creem. One that was queued for it is an ordinary
+      -- subscription again; what it really is gets looked up before the next purchase and by the daily job.
+      UPDATE billing_subscriptions SET state = 'active' WHERE state = 'superseded';
+    `);
+    for (const column of ['cancel_requested_at', 'cancel_attempts', 'cancel_next_at']) dropColumn(db, 'billing_subscriptions', column);
+
+    // Why an email was cancelled used to be stored as English text; it is a code now, shown in the reader's language.
+    const reasons: Record<string, string> = {
+      'quote deleted': 'quote_deleted',
+      'quote archived': 'quote_archived',
+      'quote no longer awaits a signature': 'not_awaiting_signature',
+      'quote expired': 'quote_expired',
+      'quote is not signed': 'not_signed',
+      superseded: 'replaced',
+    };
+    const recode = db.prepare(`UPDATE email_outbox SET error = ? WHERE status = 'canceled' AND error = ?`);
+    for (const [text, code] of Object.entries(reasons)) recode.run(code, text);
+
+    // The first release kept a quote's link when its client was changed, so whoever had the link before
+    // could open what was now addressed to someone else. Which edits changed the client was not recorded.
+    // Every open quote that was edited after it was sent, with no new link issued since, gets one now;
+    // the earlier recipient's views and comments no longer count for the current client.
+    const exposed = db
+      .prepare(
+        `SELECT q.id, q.workspace_id, q.number FROM quotes q
+          WHERE q.status IN ('sent','viewed','revision_requested') AND q.archived_at IS NULL
+            AND (SELECT a.action FROM audit_logs a
+                  WHERE a.entity_type = 'quote' AND a.entity_id = q.id AND a.action IN ('quote.updated','quote.link_regenerated','quote.recipient_changed')
+                    AND a.id > (SELECT MIN(s.id) FROM audit_logs s WHERE s.entity_type = 'quote' AND s.entity_id = q.id AND s.action = 'quote.sent')
+                  ORDER BY a.id DESC LIMIT 1) = 'quote.updated'`,
+      )
+      .all() as { id: string; workspace_id: string; number: string }[];
+    const rotate = db.prepare(
+      `UPDATE quotes SET token_version = token_version + 1, recipient_gen = recipient_gen + 1, view_count = 0, first_viewed_at = NULL, last_viewed_at = NULL,
+              status = CASE WHEN status IN ('viewed','revision_requested') THEN 'sent' ELSE status END
+        WHERE id = ?`,
+    );
+    const note = db.prepare(
+      `INSERT INTO audit_logs (workspace_id, actor_type, actor_label, action, entity_type, entity_id, detail, created_at)
+       VALUES (?, 'system', 'QuoteSign', 'quote.link_regenerated', 'quote', ?, ?, ?)`,
+    );
+    for (const quote of exposed) {
+      rotate.run(quote.id);
+      note.run(quote.workspace_id, quote.id, `${quote.number} · upgrade: edited after it was sent by a version that kept the old link; a new link was issued, send the quote again`, now);
+    }
+    if (exposed.length > 0) console.warn(`[quotesign:migrate] ${exposed.length} quote(s) edited after sending got a new link; their senders have to send them again (see each quote's activity)`);
+    db.exec(`UPDATE email_outbox SET status = 'canceled', error = 'recipient_changed'
+              WHERE status IN ('queued','failed') AND quote_id IS NOT NULL
+                AND recipient_gen IS NOT (SELECT q.recipient_gen FROM quotes q WHERE q.id = email_outbox.quote_id)
+                AND EXISTS (SELECT 1 FROM quotes q WHERE q.id = email_outbox.quote_id)`);
+    // A request for changes that no client can be shown any more (see hideUnattributedRevisions) must not
+    // keep the quote waiting for the seller in the client's eyes: the current client can sign it as it stands.
+    db.exec(`
+      UPDATE quotes SET status = 'sent'
+       WHERE status = 'revision_requested' AND archived_at IS NULL
+         AND COALESCE((SELECT r.recipient_gen FROM quote_revisions r WHERE r.quote_id = quotes.id ORDER BY r.id DESC LIMIT 1), -1) <> quotes.recipient_gen
+    `);
   },
 ];

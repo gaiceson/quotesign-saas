@@ -3,7 +3,10 @@ import { PricingCards } from '@/components/PricingCards';
 import { LegalLinks } from '@/components/SiteChrome';
 import { requireAuth } from '@/lib/auth/current';
 import { billingConfigured, billingPortalUrl } from '@/lib/billing/creem';
+import { duplicateSubscriptions } from '@/lib/billing/entitlement';
 import { hasLiveSubscription } from '@/lib/billing/webhook';
+import { getDb } from '@/lib/db';
+import { BUSINESS } from '@/lib/i18n/legal';
 import { getI18n } from '@/lib/i18n/server';
 import { effectivePlan } from '@/lib/plans';
 
@@ -16,6 +19,7 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
   const portal = billingPortalUrl();
   // A cancelled plan whose paid period has run out is, in effect, expired.
   const status = plan === 'free' && workspace.plan !== 'free' ? 'expired' : workspace.plan_status;
+  const duplicates = duplicateSubscriptions(getDb(), workspace);
 
   return (
     <div className="stack">
@@ -31,6 +35,22 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
           {plan !== 'free' && workspace.plan_expires_at && (status === 'canceling' || status === 'canceled') ? ` · ${t.accessUntil} ${new Date(workspace.plan_expires_at).toISOString().slice(0, 10)}` : ''}
         </p>
       </section>
+
+      {duplicates.length > 0 && (
+        <section className="card notice" data-testid="duplicate-subscriptions">
+          <h2>{t.duplicateTitle}</h2>
+          <p>
+            {t.duplicateHint} <a href={`mailto:${BUSINESS.email}`}>{BUSINESS.email}</a>
+          </p>
+          <ul>
+            {duplicates.map((s) => (
+              <li key={s.id}>
+                {d.pricing[s.plan!].name} · <code>{s.id}</code>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {!configured && <p className="notice">{t.notConfigured}</p>}
       <PricingCards d={d} current={plan} canCheckout={configured} inPlaceUpgrade={hasLiveSubscription(workspace)} />

@@ -8,6 +8,7 @@ import { sha256Hex } from '../tokens';
 import { normalizeEmail, requireText } from '../validate';
 import { dummyHash, hashPassword, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, verifyPassword } from '../auth/password';
 import type { AuthContext, Locale, UserRow, WorkspaceRow } from '../types';
+import { withCurrentPlan } from '../billing/entitlement';
 
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -86,15 +87,16 @@ export function getSessionContext(db: Db, token: string | undefined, now: number
     .get(sha256Hex(token), now) as UserRow | undefined;
   if (!user) return null;
   const workspace = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(user.workspace_id) as WorkspaceRow | undefined;
-  return workspace ? { user, workspace } : null;
+  return workspace ? { user, workspace: withCurrentPlan(db, workspace, now) } : null;
 }
 
 export function destroySession(db: Db, token: string | undefined): void {
   if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256Hex(token));
 }
 
-export function getWorkspace(db: Db, workspaceId: string): WorkspaceRow | null {
-  return (db.prepare('SELECT * FROM workspaces WHERE id = ?').get(workspaceId) as WorkspaceRow | undefined) ?? null;
+export function getWorkspace(db: Db, workspaceId: string, now: number = Date.now()): WorkspaceRow | null {
+  const workspace = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(workspaceId) as WorkspaceRow | undefined;
+  return workspace ? withCurrentPlan(db, workspace, now) : null;
 }
 
 /** Workspace members who receive operational notifications. */

@@ -114,7 +114,7 @@ export function periodEndOf(subscription: Record<string, unknown> | null | undef
   return typeof fromTx === 'number' && Number.isFinite(fromTx) ? fromTx : NaN;
 }
 
-function productIdOf(product: unknown): string | null {
+function idOf(product: unknown): string | null {
   if (typeof product === 'string' && product) return product;
   const id = product && typeof product === 'object' ? (product as { id?: unknown }).id : undefined;
   return typeof id === 'string' && id ? id : null;
@@ -137,7 +137,7 @@ export async function upgradeSubscription(input: { subscriptionId: string; plan:
     });
     if (!res.ok) throw new Error(`Creem responded ${res.status}`);
     const subscription = (await res.json()) as Record<string, unknown>;
-    if (productIdOf(subscription.product) !== productId) throw new Error('Creem did not confirm the new product');
+    if (idOf(subscription.product) !== productId) throw new Error('Creem did not confirm the new product');
     return { periodEnd: periodEndOf(subscription) };
   } catch (e) {
     console.error('[quotesign:billing] subscription upgrade failed:', e);
@@ -150,6 +150,9 @@ export interface RemoteSubscription {
   productId: string | null;
   /** ms, or NaN when Creem does not report one. */
   periodEnd: number;
+  /** `metadata.workspace_id`, which QuoteSign's checkout puts on every subscription it sells. */
+  workspaceId: string | null;
+  customerId: string | null;
 }
 
 /**
@@ -169,31 +172,17 @@ export async function fetchSubscription(subscriptionId: string, env: Env = proce
     if (!res.ok) throw new Error(`Creem responded ${res.status}`);
     const subscription = (await res.json()) as Record<string, unknown>;
     if (typeof subscription.status !== 'string') throw new Error('Creem returned no subscription status');
-    return { status: subscription.status, productId: productIdOf(subscription.product), periodEnd: periodEndOf(subscription) };
+    const metadata = subscription.metadata && typeof subscription.metadata === 'object' ? (subscription.metadata as Record<string, unknown>) : {};
+    return {
+      status: subscription.status,
+      productId: idOf(subscription.product),
+      periodEnd: periodEndOf(subscription),
+      workspaceId: typeof metadata.workspace_id === 'string' && metadata.workspace_id ? metadata.workspace_id : null,
+      customerId: idOf(subscription.customer),
+    };
   } catch (e) {
     console.error('[quotesign:billing] subscription lookup failed:', e);
     throw new AppError('billing_failed');
-  }
-}
-
-/**
- * Cancels a subscription at Creem right away (`POST /v1/subscriptions/{id}/cancel`).
- * Returns whether Creem confirmed it, or no longer knows the subscription. Never throws.
- */
-export async function cancelSubscription(subscriptionId: string, env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<boolean> {
-  if (!billingConfigured(env)) return false;
-  try {
-    const res = await fetchImpl(`${creemApiBase(env)}/v1/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`, {
-      method: 'POST',
-      headers: { 'x-api-key': env.CREEM_API_KEY!, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'immediate' }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok && res.status !== 404) throw new Error(`Creem responded ${res.status}`);
-    return true;
-  } catch (e) {
-    console.error(`[quotesign:billing] could not cancel subscription ${subscriptionId}:`, e);
-    return false;
   }
 }
 

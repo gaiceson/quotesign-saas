@@ -27,9 +27,10 @@ export default defineConfig({
       UPLOAD_DIR: './.data/e2e/uploads',
       ALLOW_SIGNUP: 'true',
       BILLING_PROVIDER: 'creem',
-      // Unreachable on purpose: E2E verifies that checkout failures are handled gracefully.
+      // A local stand-in (scripts/e2e-server.mjs) that knows subscriptions but cannot create checkouts:
+      // E2E verifies both a plan granted by webhook and a checkout failure handled gracefully.
       CREEM_API_KEY: 'e2e-placeholder-api-key',
-      CREEM_API_BASE: 'http://127.0.0.1:9',
+      CREEM_API_BASE: `http://127.0.0.1:${PORT + 1}`,
       CREEM_WEBHOOK_SECRET: 'e2e-placeholder-webhook-secret',
       CREEM_PRODUCT_PRO: 'prod_e2e_pro',
       CREEM_PRODUCT_BUSINESS: 'prod_e2e_business',

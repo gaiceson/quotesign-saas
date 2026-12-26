@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Db } from '@/lib/db';
 import { listAudit } from '@/lib/audit';
+import { uploadRoot } from '@/lib/files/storage';
 import { getBranding, readLogo, renameWorkspace, updateBranding } from '@/lib/services/branding';
 import sharp from 'sharp';
 import { EXE, expectCode, JPG, jpgClaiming, jpgCutScan, jpgGarbledScan, makeIndexedPng, makePng, makeRgbPng, makeTenant, PNG, reload, RGB_INK, setPlan, testDb } from '../helpers';
@@ -77,6 +80,32 @@ describe('branding (custom logo & colour, Pro and Business)', () => {
     expect(readLogo(reload(db, t).workspace)).toMatchObject({ mime: 'image/jpeg' });
     expect(readLogo(reload(db, t).workspace)!.bytes.equals(photo)).toBe(true);
     await expectCode(async () => updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: await sharp({ create: { width: 2001, height: 10, channels: 3, background: '#1f4e79' } }).jpeg().toBuffer() }), 'logo_invalid');
+  });
+
+  it('keeps exactly the file the workspace points to, also when two uploads overlap', async () => {
+    const t = await makeTenant(db, { plan: 'business' });
+    const stored = () => {
+      const dir = path.join(uploadRoot(), t.workspace.id);
+      return fs.existsSync(dir) ? fs.readdirSync(dir).map((name) => `${t.workspace.id}/${name}`) : [];
+    };
+    await updateBranding(db, t.workspace, t.actor, { color: '', logo: PNG });
+    const first = reload(db, t).workspace;
+    expect(stored()).toEqual([first.brand_logo_key]);
+    // Both requests were started with the first logo in place.
+    await Promise.all([updateBranding(db, first, t.actor, { color: '', logo: JPG }), updateBranding(db, first, t.actor, { color: '', logo: makeIndexedPng(true) })]);
+    expect(stored()).toEqual([reload(db, t).workspace.brand_logo_key]);
+    // A rejected upload leaves nothing behind either, and neither does removing the logo.
+    await expectCode(() => updateBranding(db, reload(db, t).workspace, t.actor, { color: 'nope', logo: PNG }), 'color_invalid');
+    await expectCode(() => updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: jpgCutScan() }), 'logo_invalid');
+    expect(stored()).toEqual([reload(db, t).workspace.brand_logo_key]);
+    await updateBranding(db, first, t.actor, { color: '', removeLogo: true });
+    expect(stored()).toEqual([]);
+    expect(reload(db, t).workspace.brand_logo_key).toBeNull();
+    // Saving only the colour keeps the logo that is there.
+    await updateBranding(db, reload(db, t).workspace, t.actor, { color: '', logo: PNG });
+    await updateBranding(db, first, t.actor, { color: '#112233' });
+    expect(stored()).toEqual([reload(db, t).workspace.brand_logo_key]);
+    expect(readLogo(reload(db, t).workspace)!.bytes.equals(PNG)).toBe(true);
   });
 
   it('removes the logo on request and hides branding after a downgrade', async () => {

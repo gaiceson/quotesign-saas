@@ -32,7 +32,7 @@ export default async function QuoteDetailPage({ params, searchParams }: { params
   const when = (ms: number | null) => (ms === null ? d.common.none : `${formatDateTime(ms)} UTC`);
   const editable = !archived && quote.status !== 'accepted';
   const email = clientEmailState(db, quote);
-  const emailReason = email?.state === 'canceled' && email.reason ? ((t.emailReason as Record<string, string>)[email.reason] ?? email.reason) : null;
+  const emailReason = email?.state === 'canceled' && email.reason ? ((t.emailReason as Record<string, string>)[email.reason] ?? t.emailReason.other) : null;
   const action = (fn: (form: FormData) => Promise<void>, label: string, cls = 'btn btn-ghost btn-sm') => (
     <form action={fn}>
       <input type="hidden" name="id" value={quote.id} />

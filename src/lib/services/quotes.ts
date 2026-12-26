@@ -6,6 +6,7 @@ import { logAudit } from '../audit';
 import { displayStatus, isPastDate, isValidDate, todayIso } from '../dates';
 import { formatMoney, isCurrency, minorToDecimal, parseDecimal, parseMoney, formatPercent, formatQuantity, type Currency } from '../money';
 import { limitsFor } from '../plans';
+import { withCurrentPlan } from '../billing/entitlement';
 import { computeTotals, defaultSelection, lineTotal, MAX_ITEMS, MAX_LINE_TOTAL, MAX_QUANTITY_MILLI, type DiscountType, type ItemKind, type Totals } from '../quote-math';
 import { hit } from '../rate-limit';
 import { getSecret, parseQuoteToken, signQuoteToken, verifyQuoteToken } from '../tokens';
@@ -556,7 +557,7 @@ export function resolveQuote(db: Db, token: string): PortalContext | null {
   // Verify against a dummy version when the quote is unknown so timing does not reveal existence.
   const valid = verifyQuoteToken(getSecret(db), token, quote?.token_version ?? 0);
   if (!quote || !valid || quote.archived_at !== null) return null;
-  const workspace = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(quote.workspace_id) as WorkspaceRow;
+  const workspace = withCurrentPlan(db, db.prepare('SELECT * FROM workspaces WHERE id = ?').get(quote.workspace_id) as WorkspaceRow);
   return { quote, workspace, items: loadItems(db, quote.id), signature: loadSignature(db, quote.id) };
 }
 
