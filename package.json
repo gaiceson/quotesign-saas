@@ -16,6 +16,7 @@
     "test:e2e": "playwright test",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:seed": "tsx scripts/seed.ts",
+    "billing:resolve": "tsx scripts/billing-resolve.ts",
     "cron:daily": "node --env-file=.env scripts/cron-daily.mjs"
   },
   "dependencies": {

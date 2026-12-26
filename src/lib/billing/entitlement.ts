@@ -20,8 +20,10 @@ export type SubscriptionState = 'active' | 'canceling' | 'canceled' | 'paused' |
  *
  * `lookup_seq` orders the answers Creem gave (see `nextSeq`), `checked_at` is when it was last asked,
  * whatever came of it. `unresolved` says why the last answer settled nothing: Creem did not know the
- * subscription (`missing`) or it is on a product that is not configured (`product`). `pending_plan`
- * is an upgrade that was asked for and that Creem's record has not shown yet.
+ * subscription (`missing`), it is on a product that is not configured (`product`), or the records
+ * attribute it to `disputed_workspace_id` as well as to its owner (`owner`) — which lasts until an
+ * operator has decided (`owner_confirmed_at`, see operator.ts). `pending_plan` is an upgrade that was
+ * asked for and that Creem's record has not shown yet.
  */
 export interface SubscriptionRow {
   id: string;
@@ -34,9 +36,11 @@ export interface SubscriptionRow {
   created_at: number;
   lookup_seq: number;
   checked_at: number | null;
-  unresolved: 'missing' | 'product' | null;
+  unresolved: 'missing' | 'product' | 'owner' | null;
   pending_plan: PaidTier | null;
   pending_since: number | null;
+  disputed_workspace_id: string | null;
+  owner_confirmed_at: number | null;
 }
 
 const RANK: Record<PaidTier, number> = { pro: 1, business: 2 };

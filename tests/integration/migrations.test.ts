@@ -94,7 +94,7 @@ function releasedV1(extraDdl = '', duplicates = true): Db {
   return db;
 }
 
-const LEDGER_COLUMNS = ['id', 'workspace_id', 'state', 'event_at', 'period_end', 'created_at', 'plan', 'paid_through', 'lookup_seq', 'checked_at', 'unresolved', 'pending_plan', 'pending_since'];
+const LEDGER_COLUMNS = ['id', 'workspace_id', 'state', 'event_at', 'period_end', 'created_at', 'plan', 'paid_through', 'lookup_seq', 'checked_at', 'unresolved', 'pending_plan', 'pending_since', 'disputed_workspace_id', 'owner_confirmed_at'];
 const columns = (db: Db, table: string) => (db.pragma(`table_info(${table})`) as { name: string }[]).map((c) => c.name);
 type Mail = { id: number; workspace_id: string; template: string; status: string; error: string | null; body: string; quote_id: string | null; recipient_gen: number | null };
 const outbox = (db: Db) => db.prepare('SELECT id, workspace_id, template, status, error, body, quote_id, recipient_gen FROM email_outbox ORDER BY id').all() as Mail[];

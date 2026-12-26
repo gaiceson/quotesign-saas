@@ -443,4 +443,10 @@ export const MIGRATIONS: Migration[] = [
     }
     if (exposed.length > 0) console.warn(`[quotesign:migrate] ${exposed.length} signed quote(s) edited after sending got a new link; share their certificates again (see each quote's activity)`);
   },
+
+  // 7 ── billing: a subscription the records attribute to two workspaces, and an operator's decision about it
+  (db) => {
+    addColumn(db, 'billing_subscriptions', 'disputed_workspace_id', 'TEXT');
+    addColumn(db, 'billing_subscriptions', 'owner_confirmed_at', 'INTEGER');
+  },
 ];
