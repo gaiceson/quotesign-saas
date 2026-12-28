@@ -37,6 +37,10 @@
     "billing_recover": "Tu suscripción anterior aún no ha terminado: tiene un pago pendiente o está en pausa. Actualiza el método de pago o cancélala en «Gestionar suscripción» e inténtalo de nuevo, o escríbenos a la dirección que aparece en esta página. No se ha cobrado nada.",
     "billing_unresolved": "No hemos podido confirmar el estado de una suscripción o un pago ya registrado en este espacio de trabajo, así que no se ha iniciado ninguna compra nueva. Inténtalo de nuevo en unos minutos; si el problema continúa, escríbenos a la dirección que aparece en esta página. No se ha cobrado nada.",
     "billing_unconfirmed": "Se ha enviado la solicitud de mejora, pero la suscripción no muestra el nuevo plan. No lo intentes de nuevo todavía: comprueba en «Gestionar suscripción» qué se ha cobrado o escríbenos a la dirección que aparece en esta página.",
+    "oauth_unavailable": "Este método de acceso no está disponible ahora. Usa otro o tu correo.",
+    "oauth_cancelled": "Se ha cancelado el inicio de sesión. Puedes volver a intentarlo cuando quieras.",
+    "oauth_failed": "No hemos podido completar el inicio de sesión. Inténtalo de nuevo.",
+    "oauth_email_missing": "Necesitamos tu correo para crear una cuenta. Permite el acceso a un correo verificado e inténtalo de nuevo, o regístrate con tu correo.",
     "color_invalid": "Introduce un color como código hexadecimal de 6 dígitos, p. ej., #2563eb.",
     "logo_invalid": "El logotipo debe ser un PNG o JPG válido de 1 MB y 2000 × 2000 píxeles como máximo.",
     "unknown": "Algo ha salido mal. Inténtalo de nuevo."
@@ -50,6 +54,7 @@
     "expired": "Caducado"
   },
   "auditActions": {
+    "account.login_connected": "Método de acceso conectado",
     "workspace.created": "Espacio de trabajo creado",
     "workspace.branding_updated": "Imagen de marca actualizada",
     "quote.created": "Presupuesto creado",
@@ -228,7 +233,17 @@
     "haveAccount": "¿Ya tienes una cuenta?",
     "signupClosed": "El registro de nuevas cuentas está cerrado por el momento. Escríbenos si necesitas acceso.",
     "agree": "Al crear una cuenta aceptas los siguientes documentos:",
-    "and": "y"
+    "and": "y",
+    "continueWith": "Continuar con {provider}",
+    "kakaoLogin": "Iniciar sesión con Kakao",
+    "orEmail": "o usa tu correo",
+    "socialAgree": "Si continúas con una cuenta nueva, aceptas los siguientes documentos:",
+    "linkNotice": "Ya existe una cuenta para {email}. Inicia sesión una vez como sueles hacerlo y {provider} quedará conectado.",
+    "namePlaceholder": "María García",
+    "workspacePlaceholder": "Estudio Ejemplo, S. L.",
+    "emailPlaceholder": "name@company.com",
+    "passwordPlaceholder": "Introduce tu contraseña",
+    "newPasswordPlaceholder": "Mínimo 8 caracteres"
   },
   "flash": {
     "saved": "Guardado.",
@@ -390,7 +405,10 @@
     "saveDraft": "Guardar borrador",
     "saveChanges": "Guardar cambios",
     "saveAndSend": "Guardar y enviar",
-    "cancel": "Cancelar"
+    "cancel": "Cancelar",
+    "clientNamePlaceholder": "Carlos Ruiz",
+    "clientCompanyPlaceholder": "Comercial Ejemplo, S. A.",
+    "clientEmailPlaceholder": "client@company.com"
   },
   "audit": {
     "title": "Registro de auditoría",
@@ -496,7 +514,10 @@
     "invalidTitle": "Este enlace no está activo",
     "invalidBody": "El enlace no es válido, se ha sustituido o se ha retirado el presupuesto. Pide un enlace nuevo al remitente.",
     "poweredBy": "Presupuestos y firma electrónica con",
-    "privacyNote": "Esta página es privada: solo pueden verla quienes tienen el enlace."
+    "privacyNote": "Esta página es privada: solo pueden verla quienes tienen el enlace.",
+    "signerNamePlaceholder": "María García",
+    "signerTitlePlaceholder": "p. ej., Directora de marketing",
+    "revisionPlaceholder": "p. ej., Dividir el pago en dos plazos."
   },
   "cert": {
     "title": "Certificado de aceptación",

@@ -10,6 +10,9 @@ import { dummyHash, hashPassword, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, veri
 import type { AuthContext, StoredLocale, UserRow, WorkspaceRow } from '../types';
 import { withCurrentPlan } from '../billing/entitlement';
 
+export const SESSION_COOKIE = 'qs_session';
+/** Stored instead of a hash for users who only log in with a provider; no password matches it. */
+export const NO_PASSWORD = 'none';
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export interface SignupInput {
@@ -35,7 +38,13 @@ export async function signup(db: Db, input: SignupInput, opts: { force?: boolean
   if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) throw new AppError('email_taken');
 
   const passwordHash = await hashPassword(password);
-  const now = Date.now();
+  return createAccount(db, { email, name, workspaceName, passwordHash, locale: input.locale });
+}
+
+/** Inserts a user (already validated) together with their own workspace. */
+export function createAccount(db: Db, input: { email: string; name: string; workspaceName: string; passwordHash: string; locale: StoredLocale; now?: number }): { userId: string; workspaceId: string } {
+  const { email, name, workspaceName, passwordHash } = input;
+  const now = input.now ?? Date.now();
   const userId = newId();
   const workspaceId = newId();
   try {
@@ -66,7 +75,8 @@ export async function login(db: Db, emailRaw: unknown, passwordRaw: unknown): Pr
   const email = typeof emailRaw === 'string' ? emailRaw.trim().toLowerCase() : '';
   const password = typeof passwordRaw === 'string' ? passwordRaw.slice(0, MAX_PASSWORD_LENGTH + 1) : '';
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email) as UserRow | undefined;
-  const ok = await verifyPassword(password, user?.password_hash ?? (await dummyHash()));
+  const hash = user && user.password_hash !== NO_PASSWORD ? user.password_hash : await dummyHash();
+  const ok = await verifyPassword(password, hash);
   if (!user || !ok) throw new AppError('invalid_credentials');
   return user;
 }

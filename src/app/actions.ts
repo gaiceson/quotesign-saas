@@ -6,11 +6,14 @@ import { cookies } from 'next/headers';
 import { getDb } from '@/lib/db';
 import { AppError, attempt, type ErrorCode } from '@/lib/errors';
 import { getLocale } from '@/lib/i18n/server';
+import { getAppUrl } from '@/lib/env';
 import { hit } from '@/lib/rate-limit';
-import { isPaidPlan } from '@/lib/plans';
+import { authPath, homePath, isPaidPlan, paidPlan } from '@/lib/plans';
 import { field, toLocale } from '@/lib/validate';
 import { actorOf, clearSessionCookie, requestIp, requireAuth, SESSION_COOKIE, setSessionCookie } from '@/lib/auth/current';
 import { createSession, destroySession, login, signup } from '@/lib/services/auth';
+import { completeLink, OAUTH_LINK_COOKIE } from '@/lib/services/oauth';
+import { hostCookie } from '@/lib/cookies';
 import { archiveQuote, createQuote, deleteDraft, duplicateQuote, regenerateLink, resendQuoteEmail, sendQuote, updateQuote, type QuoteInput } from '@/lib/services/quotes';
 import { MAX_LOGO_BYTES, renameWorkspace, updateBranding } from '@/lib/services/branding';
 import { startPlanChange } from '@/lib/billing/webhook';
@@ -39,27 +42,33 @@ const quotePage = (id: string) => `/dashboard/quotes/${encodeURIComponent(id)}`;
 
 export async function signupAction(form: FormData): Promise<void> {
   const db = getDb();
-  if (!hit(db, 'signupIp', await requestIp()).ok) fail('/signup', 'rate_limited');
+  const plan = paidPlan(field(form, 'plan'));
+  if (!hit(db, 'signupIp', await requestIp()).ok) fail(authPath('/signup', plan), 'rate_limited');
   const locale = toLocale(await getLocale());
   const res = await attempt(() =>
     signup(db, { email: field(form, 'email'), password: field(form, 'password'), name: field(form, 'name'), workspaceName: field(form, 'workspaceName'), locale }),
   );
-  if (!res.ok) fail('/signup', res.code);
+  if (!res.ok) fail(authPath('/signup', plan), res.code);
   await setSessionCookie(createSession(db, res.value.userId).token);
-  redirect('/dashboard');
+  redirect(homePath(plan));
 }
 
 export async function loginAction(form: FormData): Promise<void> {
   const db = getDb();
+  const plan = paidPlan(field(form, 'plan'));
   const email = field(form, 'email').trim().toLowerCase().slice(0, 254);
   // Both limits are always charged, so neither one IP nor one mailbox can be brute-forced.
   const byIp = hit(db, 'loginIp', await requestIp());
   const byEmail = hit(db, 'loginEmail', email);
-  if (!byIp.ok || !byEmail.ok) fail('/login', 'rate_limited');
+  if (!byIp.ok || !byEmail.ok) fail(authPath('/login', plan), 'rate_limited');
   const res = await attempt(() => login(db, email, field(form, 'password')));
-  if (!res.ok) fail('/login', res.code);
+  if (!res.ok) fail(authPath('/login', plan), res.code);
+  // Whoever came from a social login with this address has now shown that the account is theirs.
+  const jar = await cookies();
+  completeLink(db, res.value.id, jar.get(hostCookie(OAUTH_LINK_COOKIE))?.value);
+  jar.set(hostCookie(OAUTH_LINK_COOKIE), '', { path: '/', maxAge: 0, httpOnly: true, sameSite: 'lax', secure: getAppUrl().startsWith('https://') });
   await setSessionCookie(createSession(db, res.value.id).token);
-  redirect('/dashboard');
+  redirect(homePath(plan));
 }
 
 export async function logoutAction(): Promise<void> {

@@ -5,10 +5,10 @@ import { redirect } from 'next/navigation';
 import { getDb } from '../db';
 import { getAppUrl } from '../env';
 import { clientIp } from '../rate-limit';
-import { getSessionContext, SESSION_TTL_MS } from '../services/auth';
+import { getSessionContext, SESSION_COOKIE, SESSION_TTL_MS } from '../services/auth';
 import type { Actor, AuthContext } from '../types';
 
-export const SESSION_COOKIE = 'qs_session';
+export { SESSION_COOKIE };
 
 /** The logged-in user and their workspace, or null. Deduplicated per request. */
 export const getAuth = cache(async (): Promise<AuthContext | null> => {

@@ -27,6 +27,21 @@ export function isPaidPlan(v: unknown): v is 'pro' | 'business' {
   return v === 'pro' || v === 'business';
 }
 
+export function paidPlan(v: unknown): 'pro' | 'business' | null {
+  return isPaidPlan(v) ? v : null;
+}
+
+/** Where a new or returning user lands: the billing page when they came for a paid plan. */
+export function homePath(plan: 'pro' | 'business' | null): string {
+  return plan ? `/dashboard/billing?plan=${plan}` : '/dashboard';
+}
+
+/** Login or sign-up page that remembers the chosen plan. */
+export function authPath(page: '/login' | '/signup', plan: 'pro' | 'business' | null, error?: string): string {
+  const query = new URLSearchParams({ ...(plan && { plan }), ...(error && { error }) }).toString();
+  return query ? `${page}?${query}` : page;
+}
+
 /**
  * The plan a workspace is entitled to right now. A paid plan with a
  * `plan_expires_at` in the past (cancelled subscription whose paid period

@@ -32,6 +32,7 @@ export function secretEnv(name: string, env: Env = process.env): string {
 }
 
 const PLACEHOLDER_CHECKED = ['APP_SECRET', 'CREEM_API_KEY', 'CREEM_WEBHOOK_SECRET', 'CREEM_PRODUCT_PRO', 'CREEM_PRODUCT_BUSINESS', 'CRON_SECRET', 'RESEND_API_KEY'] as const;
+const OAUTH_PREFIXES = ['GOOGLE', 'MICROSOFT', 'GITHUB', 'KAKAO'] as const;
 
 export function getAppUrl(env: Env = process.env): string {
   return normalizeOrigin(env.APP_URL) ?? DEV_URL;
@@ -78,6 +79,12 @@ export function validateEnv(rawEnv: Env = process.env): string[] {
   const db = env.DATABASE_URL ?? '';
   if (!db) w.push('DATABASE_URL is not set; defaulting to file:./.data/quotesign.db.');
   else if (!db.startsWith('file:')) w.push('DATABASE_URL should use the file: scheme (SQLite), e.g. file:./.data/quotesign.db.');
+
+  // Social login is optional, so only a half-finished setup is worth a warning.
+  for (const p of OAUTH_PREFIXES) {
+    const missing = [`${p}_CLIENT_ID`, `${p}_CLIENT_SECRET`].filter((name) => !secretEnv(name, env));
+    if (missing.length === 1) w.push(`${missing[0]} is not set; the ${p.toLowerCase()} login button is hidden.`);
+  }
 
   const storage = (env.STORAGE_DRIVER ?? 'local').trim();
   if (storage !== 'local') w.push(`STORAGE_DRIVER "${storage}" is not supported; using local disk storage.`);

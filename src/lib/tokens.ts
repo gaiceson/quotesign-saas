@@ -36,6 +36,22 @@ export function signQuoteToken(secret: string, quoteId: string, version: number)
   return `${quoteId}.${sign(secret, quoteId, version)}`;
 }
 
+/** `<payload>.<HMAC>`: a value handed to the browser that must come back unchanged, for one purpose, before it expires. */
+export function seal(secret: string, purpose: string, value: object, expiresAt: number): string {
+  const payload = Buffer.from(JSON.stringify({ v: value, exp: expiresAt })).toString('base64url');
+  return `${payload}.${createHmac('sha256', secret).update(`${purpose}:${payload}`).digest('base64url')}`;
+}
+
+export function openSealed<T>(secret: string, purpose: string, sealed: string | undefined, now: number = Date.now()): T | null {
+  const [payload, mac, ...rest] = (sealed ?? '').split('.');
+  if (!payload || !mac || rest.length > 0) return null;
+  const expected = createHmac('sha256', secret).update(`${purpose}:${payload}`).digest();
+  const actual = Buffer.from(mac, 'base64url');
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
+  const { v, exp } = JSON.parse(Buffer.from(payload, 'base64url').toString()) as { v: T; exp: number };
+  return now < exp ? v : null;
+}
+
 const TOKEN_RE = /^([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/;
 
 export function parseQuoteToken(token: string): { quoteId: string; signature: string } | null {

@@ -477,4 +477,18 @@ export const MIGRATIONS: Migration[] = [
     addColumn(db, 'billing_subscriptions', 'needs_recheck', 'INTEGER NOT NULL DEFAULT 0');
     addColumn(db, 'billing_checkouts', 'product', 'TEXT');
   },
+
+  // 10 ── social login: provider accounts connected to a user
+  `
+  CREATE TABLE oauth_accounts (
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    email_verified INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, subject)
+  );
+  CREATE INDEX idx_oauth_accounts_user ON oauth_accounts(user_id);
+  `,
 ];

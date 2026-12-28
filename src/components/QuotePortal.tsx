@@ -172,11 +172,11 @@ export function QuotePortal({
             <div className="form-grid">
               <div>
                 <label htmlFor="signerName">{t.signerName}</label>
-                <input id="signerName" name="signerName" type="text" required maxLength={120} autoComplete="name" defaultValue={defaultSigner} />
+                <input id="signerName" name="signerName" type="text" required maxLength={120} autoComplete="name" placeholder={t.signerNamePlaceholder} defaultValue={defaultSigner} />
               </div>
               <div>
                 <label htmlFor="signerTitle">{t.signerTitle}</label>
-                <input id="signerTitle" name="signerTitle" type="text" maxLength={100} autoComplete="organization-title" />
+                <input id="signerTitle" name="signerTitle" type="text" maxLength={100} autoComplete="organization-title" placeholder={t.signerTitlePlaceholder} />
               </div>
             </div>
 
@@ -205,7 +205,7 @@ export function QuotePortal({
             {signMode === 'typed' && (
               <div className="field">
                 <label htmlFor="typedSignature">{t.typedLabel}</label>
-                <input id="typedSignature" name="typedSignature" type="text" className="typed-signature" required maxLength={100} autoComplete="off" />
+                <input id="typedSignature" name="typedSignature" type="text" className="typed-signature" required maxLength={100} autoComplete="off" placeholder={t.signerNamePlaceholder} />
               </div>
             )}
             {signError && (
@@ -240,11 +240,11 @@ export function QuotePortal({
               <input type="hidden" name="revision" value={revision} />
               <div className="field">
                 <label htmlFor="revisionAuthor">{t.revisionName}</label>
-                <input id="revisionAuthor" name="author" type="text" maxLength={100} autoComplete="name" />
+                <input id="revisionAuthor" name="author" type="text" maxLength={100} autoComplete="name" placeholder={t.signerNamePlaceholder} />
               </div>
               <div className="field">
                 <label htmlFor="revisionComment">{t.revisionComment}</label>
-                <textarea id="revisionComment" name="comment" rows={4} required maxLength={2000} />
+                <textarea id="revisionComment" name="comment" rows={4} required maxLength={2000} placeholder={t.revisionPlaceholder} />
               </div>
               <button className="btn btn-ghost">{t.revisionCta}</button>
             </form>

@@ -152,15 +152,15 @@ export function QuoteBuilder({
         <div className="form-grid">
           <div>
             <label htmlFor="clientName">{t.clientName}</label>
-            <input id="clientName" type="text" required maxLength={120} {...bind('clientName')} />
+            <input id="clientName" type="text" required maxLength={120} placeholder={t.clientNamePlaceholder} {...bind('clientName')} />
           </div>
           <div>
             <label htmlFor="clientCompany">{t.clientCompany}</label>
-            <input id="clientCompany" type="text" maxLength={120} {...bind('clientCompany')} />
+            <input id="clientCompany" type="text" maxLength={120} placeholder={t.clientCompanyPlaceholder} {...bind('clientCompany')} />
           </div>
           <div>
             <label htmlFor="clientEmail">{t.clientEmail}</label>
-            <input id="clientEmail" type="email" maxLength={254} {...bind('clientEmail')} aria-describedby="clientEmail-hint" />
+            <input id="clientEmail" type="email" maxLength={254} placeholder={t.clientEmailPlaceholder} {...bind('clientEmail')} aria-describedby="clientEmail-hint" />
             <p className="hint" id="clientEmail-hint">
               {t.clientEmailHint}
             </p>
@@ -221,7 +221,7 @@ export function QuoteBuilder({
           {discountType !== 'none' && (
             <div>
               <label htmlFor="discountValue">{t.discountValue}</label>
-              <input id="discountValue" name="discountValue" type="text" inputMode="decimal" value={discountValue} onChange={(e) => setDiscountValue(e.target.value)} />
+              <input id="discountValue" name="discountValue" type="text" inputMode="decimal" placeholder={discountType === 'percent' ? '10' : '100'} value={discountValue} onChange={(e) => setDiscountValue(e.target.value)} />
             </div>
           )}
           <div style={{ gridColumn: '1 / -1' }}>

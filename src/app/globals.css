@@ -489,7 +489,6 @@ tr:last-child td {
   border-radius: 6px 26px 6px 6px;
   box-shadow: var(--shadow);
   padding: 22px;
-  transform: rotate(1.2deg);
 }
 .sheet ul {
   list-style: none;
@@ -544,6 +543,10 @@ tr:last-child td {
 .plan li {
   margin-bottom: 6px;
 }
+.plan-chosen {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px var(--info-bg), var(--shadow);
+}
 .plan-current {
   border-color: var(--ok);
   box-shadow: 0 0 0 2px var(--ok-bg), var(--shadow);
@@ -553,6 +556,58 @@ tr:last-child td {
 .auth {
   width: min(430px, 100% - 40px);
   margin: 56px auto;
+}
+
+.social {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.social-btn {
+  width: 100%;
+  gap: 10px;
+  min-height: 44px;
+  border-color: #c8c0ad;
+  background: #fff;
+  color: #1f1f1f;
+}
+.social-btn:hover {
+  background: #f5f5f2;
+}
+.social-github,
+.social-github:hover {
+  background: #24292f;
+  border-color: #24292f;
+  color: #fff;
+}
+/* Colours and radius prescribed by Kakao's design guide. */
+.social-kakao,
+.social-kakao:hover {
+  background: #fee500;
+  border-color: #fee500;
+  border-radius: 12px;
+  color: rgba(0, 0, 0, 0.85);
+}
+.social-icon {
+  display: inline-flex;
+}
+.social-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.social-or {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 0;
+  font-size: 0.82rem;
+  color: var(--ink-soft);
+}
+.social-or::before,
+.social-or::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--line);
 }
 
 /* ── Dashboard ───────────────────────────────────────────────── */

@@ -8,10 +8,11 @@ import { confirmPendingUpgrade, hasLiveSubscription } from '@/lib/billing/webhoo
 import { getDb } from '@/lib/db';
 import { BUSINESS } from '@/lib/i18n/legal';
 import { getI18n } from '@/lib/i18n/server';
-import { effectivePlan } from '@/lib/plans';
+import { effectivePlan, paidPlan } from '@/lib/plans';
 
 export default async function BillingPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const ctx = await requireAuth();
+  const params = await searchParams;
   // An upgrade that Creem has not shown yet is looked up again when its owner opens this page.
   const { workspace, pendingPlan } = await confirmPendingUpgrade(getDb(), ctx.workspace);
   const { d } = await getI18n();
@@ -29,7 +30,7 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
         <h1>{t.title}</h1>
         <p className="muted">{t.subtitle}</p>
       </header>
-      <Flash d={d} params={await searchParams} />
+      <Flash d={d} params={params} />
 
       <section className="card">
         <p style={{ margin: 0 }}>
@@ -64,7 +65,7 @@ export default async function BillingPage({ searchParams }: { searchParams: Prom
       )}
 
       {!configured && <p className="notice">{t.notConfigured}</p>}
-      <PricingCards d={d} current={plan} canCheckout={configured && !pendingPlan} inPlaceUpgrade={hasLiveSubscription(workspace)} />
+      <PricingCards d={d} current={plan} canCheckout={configured && !pendingPlan} inPlaceUpgrade={hasLiveSubscription(workspace)} chosen={paidPlan(params.plan)} />
 
       {portal && (
         <section className="card">

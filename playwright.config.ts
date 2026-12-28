@@ -36,6 +36,8 @@ export default defineConfig({
       CREEM_PRODUCT_BUSINESS: 'prod_e2e_business',
       BILLING_PORTAL_URL: 'https://www.creem.io/my-orders/login',
       EMAIL_DRIVER: 'log',
+      // Social login against the stand-in of scripts/e2e-oauth.mjs.
+      ...Object.fromEntries(['GOOGLE', 'MICROSOFT', 'GITHUB', 'KAKAO'].flatMap((p) => [[`${p}_CLIENT_ID`, 'e2e-placeholder-id'], [`${p}_CLIENT_SECRET`, 'e2e-placeholder-secret']])),
     },
   },
 });

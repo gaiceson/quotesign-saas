@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { startCheckoutAction } from '@/app/actions';
 import type { Dict } from '@/lib/i18n';
-import { PLAN_PRICES_USD, type Plan } from '@/lib/plans';
+import { authPath, paidPlan, PLAN_PRICES_USD, type Plan } from '@/lib/plans';
 
 const ORDER: Plan[] = ['free', 'pro', 'business'];
 const RANK: Record<Plan, number> = { free: 0, pro: 1, business: 2 };
@@ -10,14 +10,14 @@ const RANK: Record<Plan, number> = { free: 0, pro: 1, business: 2 };
  * Plan cards. On the landing page they link to signup; on the billing page
  * (`current` set) higher tiers render a checkout button.
  */
-export function PricingCards({ d, current, canCheckout = false, inPlaceUpgrade = false }: { d: Dict; current?: Plan; canCheckout?: boolean; inPlaceUpgrade?: boolean }) {
+export function PricingCards({ d, current, canCheckout = false, inPlaceUpgrade = false, chosen = null }: { d: Dict; current?: Plan; canCheckout?: boolean; inPlaceUpgrade?: boolean; chosen?: Plan | null }) {
   return (
     <div className="grid-3">
       {ORDER.map((plan) => {
         const p = d.pricing[plan];
         const isCurrent = current === plan;
         return (
-          <section key={plan} className={`card plan${isCurrent ? ' plan-current' : ''}`} data-plan={plan}>
+          <section key={plan} className={`card plan${isCurrent ? ' plan-current' : chosen === plan ? ' plan-chosen' : ''}`} data-plan={plan}>
             <h3>{p.name}</h3>
             <p className="muted small">{p.blurb}</p>
             <p className="price">
@@ -30,7 +30,7 @@ export function PricingCards({ d, current, canCheckout = false, inPlaceUpgrade =
               ))}
             </ul>
             {current === undefined ? (
-              <Link href="/signup" className={`btn${plan === 'pro' ? '' : ' btn-ghost'}`}>
+              <Link href={authPath('/signup', paidPlan(plan))} className={`btn${plan === 'pro' ? '' : ' btn-ghost'}`}>
                 {plan === 'free' ? d.pricing.startFree : `${d.pricing.choose} ${p.name}`}
               </Link>
             ) : isCurrent ? (

@@ -37,6 +37,10 @@
     "billing_recover": "이전 구독이 아직 종료되지 않았습니다(결제 연체 또는 일시 중지 상태). “구독 관리”에서 결제 수단을 변경하거나 해지한 뒤 다시 시도하시거나, 이 페이지의 이메일 주소로 문의해 주세요. 결제된 금액은 없습니다.",
     "billing_unresolved": "이 워크스페이스에 이미 기록된 구독 또는 결제의 상태를 확인하지 못해 새 결제를 진행하지 않았습니다. 몇 분 뒤 다시 시도해 주시고, 계속되면 이 페이지의 이메일 주소로 문의해 주세요. 결제된 금액은 없습니다.",
     "billing_unconfirmed": "업그레이드 요청은 전송되었지만 구독에 새 플랜이 반영되지 않았습니다. 바로 다시 시도하지 마시고 “구독 관리”에서 결제 내역을 확인하시거나, 이 페이지의 이메일 주소로 문의해 주세요.",
+    "oauth_unavailable": "지금은 사용할 수 없는 로그인 방법입니다. 다른 방법이나 이메일로 로그인해 주세요.",
+    "oauth_cancelled": "로그인이 취소되었습니다. 언제든지 다시 시도할 수 있습니다.",
+    "oauth_failed": "로그인을 완료하지 못했습니다. 다시 시도해 주세요.",
+    "oauth_email_missing": "계정을 만들려면 이메일 주소가 필요합니다. 인증된 이메일 제공에 동의한 뒤 다시 시도하거나 이메일로 가입해 주세요.",
     "color_invalid": "색상은 #2563eb 같은 6자리 HEX 코드로 입력해 주세요.",
     "logo_invalid": "로고는 1MB 이하, 2000 × 2000픽셀 이하의 올바른 PNG 또는 JPG 파일이어야 합니다.",
     "unknown": "문제가 발생했습니다. 다시 시도해 주세요."
@@ -50,6 +54,7 @@
     "expired": "만료됨"
   },
   "auditActions": {
+    "account.login_connected": "로그인 방법 연결",
     "workspace.created": "워크스페이스 생성",
     "workspace.branding_updated": "브랜딩 변경",
     "quote.created": "견적서 생성",
@@ -228,7 +233,17 @@
     "haveAccount": "이미 계정이 있으신가요?",
     "signupClosed": "현재 신규 가입을 받고 있지 않습니다. 이용을 원하시면 문의해 주세요.",
     "agree": "계정을 만들면 다음에 동의하는 것으로 간주됩니다:",
-    "and": "및"
+    "and": "및",
+    "continueWith": "{provider}로 계속하기",
+    "kakaoLogin": "카카오 로그인",
+    "orEmail": "또는 이메일로 계속하기",
+    "socialAgree": "새 계정으로 계속하면 다음에 동의하는 것으로 간주됩니다:",
+    "linkNotice": "{email} 계정이 이미 있습니다. 평소 방법으로 한 번 로그인하면 {provider} 로그인이 연결됩니다.",
+    "namePlaceholder": "홍길동",
+    "workspacePlaceholder": "(주)오토덱",
+    "emailPlaceholder": "name@company.com",
+    "passwordPlaceholder": "비밀번호 입력",
+    "newPasswordPlaceholder": "8자 이상 입력"
   },
   "flash": {
     "saved": "저장되었습니다.",
@@ -390,7 +405,10 @@
     "saveDraft": "초안 저장",
     "saveChanges": "변경 사항 저장",
     "saveAndSend": "저장 후 발송",
-    "cancel": "취소"
+    "cancel": "취소",
+    "clientNamePlaceholder": "김민수",
+    "clientCompanyPlaceholder": "(주)한빛상사",
+    "clientEmailPlaceholder": "client@company.com"
   },
   "audit": {
     "title": "감사 로그",
@@ -496,7 +514,10 @@
     "invalidTitle": "사용할 수 없는 링크입니다",
     "invalidBody": "링크가 올바르지 않거나, 새 링크로 교체되었거나, 견적이 철회되었습니다. 발신자에게 새 링크를 요청해 주세요.",
     "poweredBy": "견적 · 전자서명 서비스",
-    "privacyNote": "이 페이지는 링크를 가진 사람만 볼 수 있습니다."
+    "privacyNote": "이 페이지는 링크를 가진 사람만 볼 수 있습니다.",
+    "signerNamePlaceholder": "홍길동",
+    "signerTitlePlaceholder": "예: 마케팅 팀장",
+    "revisionPlaceholder": "예: 결제를 두 번으로 나눠 주세요."
   },
   "cert": {
     "title": "서명 완료 확인서",

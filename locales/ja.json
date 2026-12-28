@@ -37,6 +37,10 @@
     "billing_recover": "以前のサブスクリプションがまだ終了していません（お支払いの遅延または一時停止中）。「サブスクリプションの管理」でお支払い方法を更新するか解約してから、もう一度お試しください。または、このページに記載のメールアドレスまでご連絡ください。請求は発生していません。",
     "billing_unresolved": "このワークスペースに記録されているサブスクリプションまたは支払いの状態を確認できなかったため、新しい決済は行いませんでした。数分後にもう一度お試しください。問題が続く場合は、このページに記載のメールアドレスまでご連絡ください。請求は発生していません。",
     "billing_unconfirmed": "アップグレードのリクエストは送信されましたが、サブスクリプションに新しいプランが反映されていません。すぐに再試行せず、「サブスクリプションの管理」で請求内容を確認するか、このページに記載のメールアドレスまでご連絡ください。",
+    "oauth_unavailable": "このログイン方法は現在ご利用いただけません。別の方法またはメールアドレスでログインしてください。",
+    "oauth_cancelled": "ログインがキャンセルされました。いつでももう一度お試しいただけます。",
+    "oauth_failed": "ログインを完了できませんでした。もう一度お試しください。",
+    "oauth_email_missing": "アカウントの作成にはメールアドレスが必要です。確認済みメールアドレスの提供を許可してもう一度お試しいただくか、メールアドレスで登録してください。",
     "color_invalid": "色は #2563eb のような6桁の16進コードで入力してください。",
     "logo_invalid": "ロゴは1 MB以下、2000 × 2000ピクセル以下の有効なPNGまたはJPGファイルにしてください。",
     "unknown": "問題が発生しました。もう一度お試しください。"
@@ -50,6 +54,7 @@
     "expired": "期限切れ"
   },
   "auditActions": {
+    "account.login_connected": "ログイン方法を連携",
     "workspace.created": "ワークスペースを作成",
     "workspace.branding_updated": "ブランディングを更新",
     "quote.created": "見積書を作成",
@@ -228,7 +233,17 @@
     "haveAccount": "すでにアカウントをお持ちの方は",
     "signupClosed": "現在、新規登録の受付を停止しています。ご利用を希望される場合はお問い合わせください。",
     "agree": "アカウントを作成すると、次に同意したものとみなされます：",
-    "and": "および"
+    "and": "および",
+    "continueWith": "{provider}で続ける",
+    "kakaoLogin": "カカオでログイン",
+    "orEmail": "またはメールアドレスで続ける",
+    "socialAgree": "新しいアカウントで続けると、次に同意したものとみなされます：",
+    "linkNotice": "{email} のアカウントはすでに存在します。いつもの方法で一度ログインすると、{provider}が連携されます。",
+    "namePlaceholder": "山田 太郎",
+    "workspacePlaceholder": "株式会社サンプル",
+    "emailPlaceholder": "name@company.com",
+    "passwordPlaceholder": "パスワードを入力",
+    "newPasswordPlaceholder": "8文字以上で入力"
   },
   "flash": {
     "saved": "保存しました。",
@@ -390,7 +405,10 @@
     "saveDraft": "下書きを保存",
     "saveChanges": "変更を保存",
     "saveAndSend": "保存して送信",
-    "cancel": "キャンセル"
+    "cancel": "キャンセル",
+    "clientNamePlaceholder": "佐藤 花子",
+    "clientCompanyPlaceholder": "株式会社みらい商事",
+    "clientEmailPlaceholder": "client@company.com"
   },
   "audit": {
     "title": "監査ログ",
@@ -496,7 +514,10 @@
     "invalidTitle": "このリンクは有効ではありません",
     "invalidBody": "リンクが無効か、新しいリンクに置き換えられたか、見積書が取り下げられました。送信者に新しいリンクをご依頼ください。",
     "poweredBy": "見積・電子署名サービス",
-    "privacyNote": "このページはリンクを知っている人だけが閲覧できます。"
+    "privacyNote": "このページはリンクを知っている人だけが閲覧できます。",
+    "signerNamePlaceholder": "山田 太郎",
+    "signerTitlePlaceholder": "例：マーケティング部長",
+    "revisionPlaceholder": "例：お支払いを2回に分けてください。"
   },
   "cert": {
     "title": "承認証明書",

@@ -37,6 +37,10 @@
     "billing_recover": "Your previous subscription is not over yet: a payment is overdue or it is paused. Update the payment method or cancel it under “Manage subscription”, then try again — or write to us at the address on this page. Nothing was charged.",
     "billing_unresolved": "We could not confirm the state of a subscription or payment that is already on record for this workspace, so nothing new was sold. Please try again in a few minutes; if this keeps happening, write to us at the address on this page. Nothing was charged.",
     "billing_unconfirmed": "The upgrade request was sent, but the subscription does not show the new plan. Please do not try again yet: check “Manage subscription” for what was charged, or write to us at the address on this page.",
+    "oauth_unavailable": "This login method is not available right now. Use another one or your email.",
+    "oauth_cancelled": "The login was cancelled. You can try again at any time.",
+    "oauth_failed": "We could not complete the login. Please try again.",
+    "oauth_email_missing": "We need your email address to create an account. Allow access to a verified email address and try again, or sign up with your email.",
     "color_invalid": "Enter a colour as a 6-digit hex code, e.g. #2563eb.",
     "logo_invalid": "The logo must be a valid PNG or JPG, no larger than 1 MB and 2000 × 2000 pixels.",
     "unknown": "Something went wrong. Please try again."
@@ -50,6 +54,7 @@
     "expired": "Expired"
   },
   "auditActions": {
+    "account.login_connected": "Login method connected",
     "workspace.created": "Workspace created",
     "workspace.branding_updated": "Branding updated",
     "quote.created": "Quote created",
@@ -228,7 +233,17 @@
     "haveAccount": "Already have an account?",
     "signupClosed": "New sign-ups are currently closed. Contact us if you need access.",
     "agree": "By creating an account you agree to our",
-    "and": "and"
+    "and": "and",
+    "continueWith": "Continue with {provider}",
+    "kakaoLogin": "Login with Kakao",
+    "orEmail": "or use your email",
+    "socialAgree": "If you continue with a new account, you agree to our",
+    "linkNotice": "An account for {email} already exists. Log in once the way you usually do, and {provider} will be connected to it.",
+    "namePlaceholder": "Jane Smith",
+    "workspacePlaceholder": "Acme Studio",
+    "emailPlaceholder": "name@company.com",
+    "passwordPlaceholder": "Enter your password",
+    "newPasswordPlaceholder": "At least 8 characters"
   },
   "flash": {
     "saved": "Saved.",
@@ -390,7 +405,10 @@
     "saveDraft": "Save draft",
     "saveChanges": "Save changes",
     "saveAndSend": "Save & send",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "clientNamePlaceholder": "Jordan Lee",
+    "clientCompanyPlaceholder": "Acme Inc.",
+    "clientEmailPlaceholder": "client@company.com"
   },
   "audit": {
     "title": "Audit log",
@@ -496,7 +514,10 @@
     "invalidTitle": "This link is not active",
     "invalidBody": "The link is invalid, has been replaced, or the quote was withdrawn. Please ask the sender for a new link.",
     "poweredBy": "Quotes & e-signature by",
-    "privacyNote": "This page is private to people who have the link."
+    "privacyNote": "This page is private to people who have the link.",
+    "signerNamePlaceholder": "Jordan Lee",
+    "signerTitlePlaceholder": "e.g. Head of Marketing",
+    "revisionPlaceholder": "e.g. Please split the payment into two instalments."
   },
   "cert": {
     "title": "Certificate of Acceptance",

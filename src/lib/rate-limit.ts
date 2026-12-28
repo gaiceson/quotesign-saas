@@ -52,6 +52,8 @@ export const LIMITS = {
   loginIp: [20, 15 * 60],
   loginEmail: [10, 15 * 60],
   signupIp: [20, 60 * 60],
+  /** Returns from a social login provider, each of which costs requests to the provider. */
+  oauthIp: [30, 15 * 60],
   /** Accept & Sign attempts, per client IP and per quote. */
   signIp: [20, 10 * 60],
   signQuote: [10, 10 * 60],

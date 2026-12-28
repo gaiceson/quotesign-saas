@@ -32,7 +32,10 @@ const creem = createServer((req, res) => {
 creem.listen(Number(new URL(process.env.CREEM_API_BASE ?? 'http://127.0.0.1:3913').port), '127.0.0.1');
 
 const nextBin = createRequire(import.meta.url).resolve('next/dist/bin/next');
-const child = spawn(process.execPath, [nextBin, 'start', '-p', process.env.PORT ?? '3100'], { stdio: 'inherit' });
+const child = spawn(process.execPath, [nextBin, 'start', '-p', process.env.PORT ?? '3100'], {
+  stdio: 'inherit',
+  env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./e2e-oauth.mjs', import.meta.url).href}` },
+});
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => child.kill(sig));
 child.on('exit', (code) => {
   creem.close();

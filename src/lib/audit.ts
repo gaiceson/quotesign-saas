@@ -2,6 +2,7 @@ import type { Db } from './db';
 import type { Actor, AuditRow } from './types';
 
 export type AuditAction =
+  | 'account.login_connected'
   | 'workspace.created'
   | 'workspace.branding_updated'
   | 'quote.created'

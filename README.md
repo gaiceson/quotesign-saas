@@ -59,12 +59,22 @@ All settings are environment variables; see [.env.example](.env.example).
 | `DATABASE_URL` | SQLite file, e.g. `file:./.data/quotesign.db`. |
 | `UPLOAD_DIR` | Directory for brand logos. |
 | `ALLOW_SIGNUP` | `false` closes public registration. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (and the same for `MICROSOFT_`, `GITHUB_`, `KAKAO_`) | Social login, see below. Optional; a provider without both values is not offered. |
+| `MICROSOFT_TENANT_ID` | `common` (default) or a single tenant. |
 | `BILLING_PROVIDER` | `creem`. |
 | `CREEM_API_KEY`, `CREEM_WEBHOOK_SECRET` | Creem credentials. Upgrades are offered only when the API key, the webhook secret and two different product ids are all set. |
 | `CREEM_PRODUCT_PRO`, `CREEM_PRODUCT_BUSINESS` | Creem product ids for the $49 and $99 plans. |
 | `BILLING_PORTAL_URL` | Customer portal link shown on the billing page. |
 | `EMAIL_DRIVER` | `log` (stored in `email_outbox` only) or `resend` (needs `RESEND_API_KEY`, `EMAIL_FROM`). |
 | `CRON_SECRET` | Bearer token for `POST /api/cron/daily`. |
+
+### Social login
+
+Register an app with each provider you want to offer, with the redirect URI `<APP_URL>/api/auth/oauth/<provider>/callback` (`google`, `microsoft`, `github`, `kakao`), and put its client id and secret in the environment. Kakao: use the REST API key as the id, switch on Kakao Login and its client secret, and enable the consent items *email* and *nickname* (Kakao grants the email item only to approved business apps).
+
+- The first login creates the user and a workspace named after them (rename it under Settings). `ALLOW_SIGNUP=false` applies here too.
+- If an account with the same address already exists, the visitor logs in once the usual way and the provider is then connected. Only when both providers have confirmed the address does this happen by itself. Microsoft does not count as confirming: an organisation's administrator can enter any address.
+- A provider that shares no email address cannot create an account.
 
 ### Creem
 
@@ -137,7 +147,7 @@ Values still set to their `.env.example` placeholder (`replace-with-…`) are tr
 
 Back up `.data/` (database and logos).
 
-Schema changes are applied automatically at startup. Migrations (`src/lib/db/schema.ts`) are append-only since migration 5: a released migration is not edited, each new step is added at the end (migrations 6 to 9 were), and `tests/integration/migrations.test.ts` upgrades a database created by the first release (whose schema is pinned there by its SHA-256).
+Schema changes are applied automatically at startup. Migrations (`src/lib/db/schema.ts`) are append-only since migration 5: a released migration is not edited, each new step is added at the end (migrations 6 to 10 were), and `tests/integration/migrations.test.ts` upgrades a database created by the first release (whose schema is pinned there by its SHA-256).
 
 That rule was broken before any deployment existed: migrations 2 and 3 were revised in place during review, migration 2 three times. The supported upgrade paths are a new database and a database of the first release. **A database that ran one of the intermediate commits** (between the first release and this version) is brought to the current schema, but workspace-to-subscription assignments that an intermediate form of migration 2 removed are not restored; restore such a database from a backup taken before that upgrade, or check `billing_subscriptions` against Creem by hand.
 
@@ -154,8 +164,9 @@ What the upgrade from the first release does to existing data, on purpose:
 ## Security notes
 
 - Passwords are hashed with scrypt. Session tokens are random; only their SHA-256 is stored. The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS.
+- Social login uses the authorization-code flow with PKCE and a random state bound to the browser by an `HttpOnly` cookie (`__Host-` on HTTPS). Provider tokens are used once to read the profile and are not stored. Users are recognised by the provider's user id, never by address alone.
 - Every dashboard query is scoped by workspace id; cross-tenant access returns 404.
-- Rate limits live in the `rate_limits` table, so they hold across restarts. The client IP is taken from `CF-Connecting-IP` first, then `X-Forwarded-For`. Login, signup, signing and revision requests are limited per IP; signing and revision requests are also limited per quote (charged only for a link that resolves), and emails to a client are limited per quote.
+- Rate limits live in the `rate_limits` table, so they hold across restarts. The client IP is taken from `CF-Connecting-IP` first, then `X-Forwarded-For`. Login, signup, social login, signing and revision requests are limited per IP; signing and revision requests are also limited per quote (charged only for a link that resolves), and emails to a client are limited per quote.
 - Signing and revision requests are accepted only from QuoteSign's own pages: `Sec-Fetch-Site` must be `same-origin`, or, for browsers that do not send it, `Origin` must equal the origin of `APP_URL`. Other sites, sibling subdomains, sandboxed pages (`Origin: null`) and requests that state no origin at all are refused, so **`APP_URL` must be the address users actually open**.
 - Magic links are HMAC-signed and verified in constant time, and the `quotes` table stores no token. The link is not stored in `email_outbox` either, whatever the email driver: the stored body holds a placeholder, and the link valid at that moment is filled in when the email is delivered. An email that is still waiting is re-checked at delivery and dropped if the quote was archived, deleted, signed, expired, re-addressed or already covered by a newer email; it is updated, not dropped, when only the quote's content or the workspace name changed. Outbox rows are deleted after 90 days. Changing the client's name, company or email on a sent quote issues a new link, revokes the old one and starts view tracking over; revision comments of the earlier recipient stay visible to the workspace only. Client pages are `noindex`, `no-store` and use `Referrer-Policy: same-origin`.
 - Signature images and logos are validated structurally, not by their first bytes: PNG chunk checksums, header fields and the inflated pixel data must be consistent (JPEG: quantisation and Huffman tables, exactly one supported frame header, at least one scan with data, and the end marker as the last bytes; indexed PNGs need a valid palette), with size and dimension caps and nothing allowed after the end of the image. The test suite cross-checks the validator against a real decoder. A logo must in addition decode completely in a real decoder (libvips via `sharp`, a runtime dependency), which catches picture data that is cut off or overwritten inside an otherwise well-formed file. JPEG has no checksums, so damage that still happens to decode cannot be told from a picture by anyone. A signature must contain visible ink: an untouched canvas, white or transparent strokes and a stray dot are rejected, and so is any PNG whose transparency is not in the pixels themselves (palette or `tRNS`).
