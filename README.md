@@ -6,7 +6,7 @@ Send one link. The client opens it without an account, ticks the optional add-on
 
 - Production URL: `https://quotesign.aiautodeck.com` (Cloudflare Tunnel → `localhost:3902`)
 - Stack: Next.js 16 (App Router) · React 19 · TypeScript · SQLite (`better-sqlite3`) · Node 22
-- Languages: English (default), Korean, Japanese and Spanish, switched with the dropdown in every header. Emails are sent in English or Korean; the legal pages are in English only
+- Languages: English (default), Korean, Japanese and Spanish, switched with the dropdown in every header. Emails are sent in English or Korean
 
 ## Features
 

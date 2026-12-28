@@ -1,15 +1,15 @@
 import { getDict } from '@/lib/i18n';
 import { BUSINESS, getLegal, LEGAL_UPDATED, type LegalDoc } from '@/lib/i18n/legal';
+import type { Locale } from '@/lib/types';
 
-/** The English original is the text that applies, whatever language the interface is in. */
-export function LegalPage({ doc }: { doc: LegalDoc }) {
-  const d = getDict('en');
-  const content = getLegal(doc, 'en');
+export function LegalPage({ doc, locale }: { doc: LegalDoc; locale: Locale }) {
+  const d = getDict(locale);
+  const content = getLegal(doc, locale);
   return (
-    <article className="narrow legal section" lang="en">
+    <article className="narrow legal section">
       <h1>{content.title}</h1>
       <p className="muted small">
-        {d.legal.lastUpdated}: {LEGAL_UPDATED}
+        {d.legal.lastUpdated}: {LEGAL_UPDATED[doc]}
       </p>
       <p>{content.intro}</p>
       {content.sections.map((s) => (
@@ -32,8 +32,12 @@ export function LegalPage({ doc }: { doc: LegalDoc }) {
           <dt>{d.footer.address}</dt>
           <dd>
             {BUSINESS.address}
-            <br />
-            {BUSINESS.addressEn}
+            {locale !== 'ko' && (
+              <>
+                <br />
+                {BUSINESS.addressEn}
+              </>
+            )}
           </dd>
           <dt>{d.footer.contact}</dt>
           <dd>

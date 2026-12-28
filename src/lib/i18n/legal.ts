@@ -1,4 +1,4 @@
-import type { StoredLocale } from '../types';
+import type { Locale } from '../types';
 
 /** Legally required seller information, shown on every legal page and in the footer. */
 export const BUSINESS = {
@@ -10,9 +10,10 @@ export const BUSINESS = {
   email: 'gaiceson@gmail.com',
 } as const;
 
-export const LEGAL_UPDATED = '2026-12-26';
-
 export type LegalDoc = 'terms' | 'privacy' | 'refund';
+
+/** Date of the last change in substance; adding a translation is not one. */
+export const LEGAL_UPDATED: Record<LegalDoc, string> = { terms: '2026-12-26', privacy: '2026-12-29', refund: '2026-12-26' };
 
 export interface LegalContent {
   title: string;
@@ -120,7 +121,7 @@ const en: Record<LegalDoc, LegalContent> = {
       },
       {
         heading: '3. Cookies',
-        body: ['We use only essential cookies: a session cookie to keep you logged in and a preference cookie that remembers your language (English or Korean). We do not use advertising or cross-site tracking cookies.'],
+        body: ['We use only essential cookies: a session cookie to keep you logged in and a preference cookie that remembers your language (English, Korean, Japanese or Spanish). We do not use advertising or cross-site tracking cookies.'],
       },
       {
         heading: '4. Processors we rely on',
@@ -267,7 +268,7 @@ const ko: Record<LegalDoc, LegalContent> = {
           '회사는 개인정보를 판매하지 않으며, 견적서와 서명을 광고 또는 머신러닝 모델 학습에 사용하지 않습니다.',
         ],
       },
-      { heading: '3. 쿠키', body: ['로그인 유지를 위한 세션 쿠키와 언어 설정(영어/한국어)을 기억하는 쿠키 등 필수 쿠키만 사용합니다. 광고 또는 사이트 간 추적 쿠키는 사용하지 않습니다.'] },
+      { heading: '3. 쿠키', body: ['로그인 유지를 위한 세션 쿠키와 언어 설정(영어/한국어/일본어/스페인어)을 기억하는 쿠키 등 필수 쿠키만 사용합니다. 광고 또는 사이트 간 추적 쿠키는 사용하지 않습니다.'] },
       {
         heading: '4. 처리 위탁',
         body: [
@@ -305,8 +306,326 @@ const ko: Record<LegalDoc, LegalContent> = {
   },
 };
 
-const CONTENT: Record<StoredLocale, Record<LegalDoc, LegalContent>> = { en, ko };
+// Terms used below: 利用者 = Customer, 取引先 = Client.
+const ja: Record<LegalDoc, LegalContent> = {
+  terms: {
+    title: '利用規約',
+    intro: `本規約は、${BUSINESS.name}（以下「当社」）が運営するQuoteSign（以下「本サービス」）の利用条件を定めるものです。アカウントを作成するか本サービスを利用することにより、本規約に同意したものとみなされます。`,
+    sections: [
+      {
+        heading: '第1条（本サービスの内容）',
+        body: [
+          'QuoteSignは、事業者であるお客様（以下「利用者」）が見積書を作成し、専用リンクで自らの顧客（以下「取引先」）に送付し、取引先がオプションを選択したうえで電子的に承認・署名できるようにし、その過程を監査証跡として記録するサービスです。',
+          '当社は、機能を改善、変更または終了することがあります。変更により、利用者が料金を支払った本サービスの内容が大幅に縮小される場合、利用者は解約し、未使用期間について日割りでの返金を請求できます。',
+        ],
+      },
+      {
+        heading: '第2条（アカウントおよびワークスペース）',
+        body: [
+          '利用者は、正確な情報を提供し、パスワードを秘密に管理しなければなりません。ワークスペース内で行われるすべての活動について、利用者が責任を負います。',
+          '利用者は18歳以上であり、所属組織を代表して拘束力のある契約を締結する権限を有していなければなりません。',
+        ],
+      },
+      {
+        heading: '第3条（見積リンクおよび電子署名）',
+        body: [
+          '送信された見積書ごとに専用リンクが発行されます。リンクを保有する人は誰でも見積書を閲覧し署名できるため、利用者は、意図した取引先にのみリンクを送付し、リンクが漏えいした場合には再発行する責任を負います。',
+          '取引先が見積書を承認すると、当社は、署名者の氏名と役職、署名、日時、IPアドレス、および承認された文書のSHA-256ハッシュを記録します。QuoteSignは、この記録を承認の証拠として提供するものであり、利用者と取引先との間の契約の当事者ではなく、その執行可能性を保証するものでもありません。見積書の内容、署名者の権限、および特定の取引について法令上別の方式の署名が必要かどうかの確認は、利用者の責任とします。',
+          '見積書の当事者は、適用法令が認める範囲において、本サービスを通じて行われた電子署名が手書きの署名と同一の効力を有することを意図していることに同意します。',
+        ],
+      },
+      {
+        heading: '第4条（禁止事項）',
+        body: [
+          '利用者は、詐欺的、誤解を招く、または違法な見積書の送付、署名の偽造またはなりすまし、マルウェアまたは違法なコンテンツのアップロード、他のワークスペースへのアクセスの試み、本サービスの探索または妨害、当社の書面による同意のない再販売を目的として、本サービスを利用してはなりません。',
+          '当社は、本規約に違反するアカウント、または本サービスもしくは他の利用者を危険にさらすアカウントを停止することがあります。',
+        ],
+      },
+      {
+        heading: '第5条（プラン、料金および支払い）',
+        body: [
+          'Freeプランは、公表された上限の範囲内で無料で提供されます。Pro（月額USD 49）およびBusiness（月額USD 99）は、解約されるまで毎月前払いで請求されるサブスクリプションです。',
+          '決済は、販売代行者（Merchant of Record）であるCreemが処理し、適用される税金が加算されることがあります。返金については、返金ポリシーに従います。',
+          '当社は、少なくとも30日前に通知したうえで料金を変更することがあります。変更後の料金は、次の請求期間から適用されます。',
+        ],
+      },
+      {
+        heading: '第6条（利用者のコンテンツ）',
+        body: [
+          '見積書に関するすべての権利は利用者に、署名に関するすべての権利は取引先に帰属します。利用者は当社に対し、本サービスの運営のみを目的としてこれらを保存、処理および表示する限定的な権利を許諾します。',
+          '利用者は、当社に連絡することによりデータを削除できます。アカウントの閉鎖時、当社は、法令によりより長い保存が求められる場合を除き、30日以内にワークスペースのデータを削除します。',
+        ],
+      },
+      {
+        heading: '第7条（提供状況および免責）',
+        body: [
+          '本サービスは「現状有姿」かつ「提供可能な限度」で提供されます。当社は、本サービスが中断しないこと、または誤りがないことを保証しません。また、本サービスは、法律、税務または会計に関する助言ではありません。価格、税金および合計は、利用者が入力した数値に基づいて計算されます。その正確性、ならびに利用者自身の税務上および規制上の義務については、利用者が引き続き責任を負います。',
+        ],
+      },
+      {
+        heading: '第8条（責任の制限）',
+        body: [
+          '法令が認める最大限の範囲において、当社は、間接損害、付随的損害もしくは結果的損害、または利益、データもしくは信用の喪失について責任を負いません。請求に関する当社の責任の総額は、その請求の原因が生じる前の12か月間に利用者が本サービスについて支払った料金を上限とします。',
+        ],
+      },
+      {
+        heading: '第9条（終了）',
+        body: ['利用者は、いつでも本サービスの利用を中止し、サブスクリプションを解約できます。当社は、本規約に対する重大な違反がある場合、合理的に可能なときは通知したうえで、アクセスを終了または停止することがあります。'],
+      },
+      {
+        heading: '第10条（準拠法および管轄）',
+        body: ['本規約は、大韓民国の法律に準拠します。紛争については、消費者保護に関する強行法規に別段の定めがある場合を除き、ソウル南部地方法院を管轄裁判所とします。'],
+      },
+      { heading: '第11条（お問い合わせ）', body: [`本規約に関するお問い合わせ：${E}`] },
+    ],
+  },
+  privacy: {
+    title: 'プライバシーポリシー',
+    intro: `本ポリシーは、${BUSINESS.name}（以下「当社」）がQuoteSignにおいて個人データをどのように取り扱うかを説明するものです。利用者が取引先に送付する見積書、および取引先が提供する署名については、利用者がデータ管理者であり、当社はその処理者として取り扱います。`,
+    sections: [
+      {
+        heading: '1. 収集するデータ',
+        body: [
+          'アカウントデータ：氏名、仕事用メールアドレス、ワークスペース名、およびソルト付きでハッシュ化したパスワード。パスワードを平文で保存することはありません。',
+          '利用者が入力した取引先のデータ：担当者名、会社名、メールアドレス、および各見積書の内容。',
+          '取引先が見積書を承認したときに作成される署名記録：署名者の氏名と役職、手書きまたは入力された署名、日時、IPアドレス、ブラウザのユーザーエージェント、選択されたオプション、および承認された文書のSHA-256ハッシュ。修正依頼（コメントおよび任意で入力された名前）も同じ方法で保存されます。',
+          '見積書の閲覧状況：見積リンクが最初に開かれた日時、閲覧回数、および閲覧元のIPアドレス。',
+          '技術データ：セキュリティ、レート制限および監査ログのためのIPアドレス、日時および操作内容。セッションCookieは、当社のサーバーにはハッシュとしてのみ保存されます。',
+          '請求データ：プラン、サブスクリプションの状態、およびCreemの顧客・サブスクリプション識別子。当社がカード番号を受け取ることや保存することはありません。',
+        ],
+      },
+      {
+        heading: '2. データの利用目的',
+        body: [
+          '本サービスの提供：ユーザーの認証、見積リンクの送付、見積書の表示、閲覧と署名の記録、署名完了証明書の作成、および関連する通知の送信。',
+          '本サービスの保護：不正利用の防止、インシデントの調査、および監査ログの維持。',
+          'サブスクリプションの請求、ならびに法律上および税務上の義務の履行。',
+          '当社は、個人データを販売せず、見積書や署名を広告または機械学習モデルの学習に使用しません。',
+        ],
+      },
+      {
+        heading: '3. Cookie',
+        body: ['当社は、ログイン状態を維持するためのセッションCookieと、言語設定（英語、韓国語、日本語、スペイン語）を記憶するための設定Cookieという、必須のCookieのみを使用します。広告用またはサイト横断的なトラッキング用のCookieは使用しません。'],
+      },
+      {
+        heading: '4. 委託先',
+        body: [
+          'Hostinger（サーバーホスティングおよびデータ保存）、Cloudflare（ネットワーク配信およびDDoS対策）、Creem（決済、販売代行者）、および有効にされている場合は、取引関連メールを配信するメール配信事業者。',
+          'これらの事業者は、当社の指示に従ってデータを処理し、適切な保護措置のもとで、お住まいの国以外でデータを処理することがあります。',
+        ],
+      },
+      {
+        heading: '5. 保存期間',
+        body: [
+          'ワークスペースのデータ、見積書、署名記録および監査ログは、ワークスペースが有効な間は保存されます（署名済みの記録は、双方の当事者にとって合意の証拠となります）。法令によりより長い期間の保存が求められる場合を除き、アカウントの閉鎖から30日以内に削除されます。',
+          '請求記録は、税法が求める期間（韓国では通常5年間）保存されます。',
+        ],
+      },
+      {
+        heading: '6. セキュリティ',
+        body: ['通信は転送中に暗号化されます（TLS）。ワークスペースは論理的に分離され、見積リンクは暗号学的に署名されていて失効させることができます。署名済みの文書にはすべてSHA-256によるフィンガープリントが付与され、後からの変更を検知できます。また、アクセスは記録されます。'],
+      },
+      {
+        heading: '7. お客様の権利',
+        body: [
+          `ご自身の個人データの開示、訂正、削除もしくはエクスポートを請求し、または処理に異議を申し立てるには、${E}までメールでご連絡ください。30日以内に回答します。`,
+          '見積書を受け取った、または見積書に署名した取引先の方は、まず見積書を送付した組織にお問い合わせください。当社は、その組織がご請求に対応できるよう支援します。',
+        ],
+      },
+      { heading: '8. 変更', body: ['変更がある場合は本ページに掲載し、上記の日付を更新します。重要な変更は、ワークスペースの所有者にメールで通知します。'] },
+      { heading: '9. お問い合わせ', body: [`個人情報保護責任者：${BUSINESS.representative}、${E}`] },
+    ],
+  },
+  refund: {
+    title: '返金ポリシー',
+    intro: `本ポリシーは、${BUSINESS.name}が販売するQuoteSignの有料サブスクリプション（ProおよびBusiness）に適用されます。決済は、当社の販売代行者（Merchant of Record）であるCreemが処理します。`,
+    sections: [
+      {
+        heading: '1. 14日間の返金保証',
+        body: ['ご満足いただけない場合は、有料プランの最初のお支払いから14日以内に返金をご請求ください。全額を返金します。この保証は、ワークスペースごとに1回限り適用されます。'],
+      },
+      {
+        heading: '2. 更新',
+        body: ['サブスクリプションは毎月更新されます。更新時のお支払いは原則として返金の対象外ですが、意図しない更新で請求された場合は、請求から7日以内にご連絡ください。その期間に有料機能が使用されていなければ返金します。'],
+      },
+      {
+        heading: '3. 解約',
+        body: ['お支払いページからリンクされているカスタマーポータルで、いつでも解約できます。プランは支払い済みの期間が終了するまで有効で、その後ワークスペースはFreeプランに移行します。解約によってデータが削除されることはありません。'],
+      },
+      {
+        heading: '4. サービスの障害および重複請求',
+        body: ['本サービスを実質的に利用できなかった場合、または二重にもしくは誤って請求された場合は、上記の期限にかかわらず、該当する金額を返金します。'],
+      },
+      {
+        heading: '5. 返金の請求方法',
+        body: [`アカウントのメールアドレスから、ワークスペース名とお支払い日を記載して${E}までメールをお送りください。承認された返金は、通常5～10営業日以内に元のお支払い方法に返金されます。`],
+      },
+      { heading: '6. 法律上の権利', body: ['本ポリシーは、消費者保護に関する強行法規に基づくお客様の権利を制限するものではありません。'] },
+    ],
+  },
+};
 
-export function getLegal(doc: LegalDoc, locale: StoredLocale): LegalContent {
+// Terms used below: Usuario = Customer, Cliente = Client.
+const es: Record<LegalDoc, LegalContent> = {
+  terms: {
+    title: 'Términos del servicio',
+    intro: `Estos Términos regulan el uso de QuoteSign (el «Servicio»), operado por ${BUSINESS.name} («nosotros»). Al crear una cuenta o utilizar el Servicio, aceptas estos Términos.`,
+    sections: [
+      {
+        heading: '1. El Servicio',
+        body: [
+          'QuoteSign permite a las empresas usuarias («Usuarios») crear presupuestos, enviarlos a sus propios clientes («Clientes») mediante enlaces privados, permitir que los Clientes elijan extras opcionales y obtener una aceptación y una firma electrónicas con un registro de auditoría.',
+          'Podemos mejorar, modificar o retirar funciones. Si un cambio reduce de forma sustancial el Servicio por el que has pagado, puedes cancelar y solicitar un reembolso prorrateado del periodo no utilizado.',
+        ],
+      },
+      {
+        heading: '2. Cuentas y espacios de trabajo',
+        body: [
+          'Debes facilitar información veraz y mantener tu contraseña en secreto. Eres responsable de toda la actividad de tu espacio de trabajo.',
+          'Debes tener al menos 18 años y capacidad para celebrar un contrato vinculante en nombre de tu organización.',
+        ],
+      },
+      {
+        heading: '3. Enlaces de presupuestos y firmas electrónicas',
+        body: [
+          'Cada presupuesto enviado tiene un enlace privado. Cualquier persona que tenga el enlace puede ver el presupuesto y firmarlo, por lo que eres responsable de enviarlo únicamente al Cliente previsto y de regenerarlo si se divulga.',
+          'Cuando un Cliente acepta un presupuesto, registramos el nombre y el cargo del firmante, la firma, la fecha y hora, la dirección IP y un hash SHA-256 del documento aceptado. QuoteSign proporciona este registro como prueba de la aceptación; no es parte en ningún acuerdo entre tú y tu Cliente ni garantiza su exigibilidad. Eres responsable del contenido de tus presupuestos, de la capacidad del firmante para obligarse y de comprobar si una operación concreta exige legalmente otra forma de firma.',
+          'Las partes de un presupuesto acuerdan que la firma electrónica realizada a través del Servicio pretende tener el mismo efecto que una firma manuscrita, en la medida en que lo permita la ley aplicable.',
+        ],
+      },
+      {
+        heading: '4. Uso aceptable',
+        body: [
+          'No puedes utilizar el Servicio para enviar presupuestos fraudulentos, engañosos o ilícitos, falsificar una firma o suplantar al firmante, subir software malicioso o contenido ilegal, intentar acceder a otro espacio de trabajo, sondear o interrumpir el Servicio, ni revenderlo sin nuestro consentimiento por escrito.',
+          'Podemos suspender las cuentas que incumplan estos Términos o que pongan en riesgo el Servicio o a otros usuarios.',
+        ],
+      },
+      {
+        heading: '5. Planes, tarifas y pago',
+        body: [
+          'El plan Free se ofrece sin coste dentro de sus límites publicados. Pro (USD 49/mes) y Business (USD 99/mes) son suscripciones que se facturan mensualmente por adelantado hasta su cancelación.',
+          'Los pagos los procesa Creem, que actúa como comerciante registrado (merchant of record) y puede añadir los impuestos aplicables. Los reembolsos se rigen por nuestra Política de reembolso.',
+          'Podemos modificar los precios con un preaviso mínimo de 30 días; los cambios se aplican a partir de tu siguiente periodo de facturación.',
+        ],
+      },
+      {
+        heading: '6. Tu contenido',
+        body: [
+          'Conservas todos los derechos sobre tus presupuestos, y los Clientes, sobre sus firmas. Nos concedes una licencia limitada para almacenarlos, tratarlos y mostrarlos con el único fin de operar el Servicio.',
+          'Puedes eliminar tus datos poniéndote en contacto con nosotros. Al cerrar la cuenta, eliminamos los datos del espacio de trabajo en un plazo de 30 días, salvo que la ley exija conservarlos durante más tiempo.',
+        ],
+      },
+      {
+        heading: '7. Disponibilidad y exención de garantías',
+        body: [
+          'El Servicio se presta «tal cual» y «según disponibilidad». No garantizamos que funcione sin interrupciones ni errores, y no constituye asesoramiento jurídico, fiscal ni contable. Los precios, impuestos y totales se calculan a partir de las cifras que introduces; sigues siendo responsable de su exactitud y de tus propias obligaciones fiscales y normativas.',
+        ],
+      },
+      {
+        heading: '8. Limitación de responsabilidad',
+        body: [
+          'En la máxima medida permitida por la ley, no respondemos de daños indirectos, incidentales o consecuentes, ni de la pérdida de beneficios, datos o fondo de comercio. Nuestra responsabilidad total por cualquier reclamación se limita a las tarifas que hayas pagado por el Servicio en los 12 meses anteriores al hecho que la origine.',
+        ],
+      },
+      {
+        heading: '9. Terminación',
+        body: ['Puedes dejar de utilizar el Servicio y cancelar tu suscripción en cualquier momento. Podemos cancelar o suspender el acceso por incumplimiento grave de estos Términos, con aviso previo cuando sea razonablemente posible.'],
+      },
+      {
+        heading: '10. Ley aplicable',
+        body: ['Estos Términos se rigen por las leyes de la República de Corea. Las controversias se someten a la jurisdicción del Tribunal del Distrito Sur de Seúl, salvo que la normativa imperativa de protección de los consumidores disponga otra cosa.'],
+      },
+      { heading: '11. Contacto', body: [`Preguntas sobre estos Términos: ${E}.`] },
+    ],
+  },
+  privacy: {
+    title: 'Política de privacidad',
+    intro: `Esta Política explica cómo ${BUSINESS.name} («nosotros») trata los datos personales en QuoteSign. Respecto a los presupuestos que los Usuarios envían a sus Clientes y a las firmas que estos proporcionan, el Usuario es el responsable del tratamiento y nosotros actuamos como encargados.`,
+    sections: [
+      {
+        heading: '1. Datos que recogemos',
+        body: [
+          'Datos de la cuenta: nombre, correo de trabajo, nombre del espacio de trabajo y un hash con sal de tu contraseña. Nunca almacenamos contraseñas en texto sin cifrar.',
+          'Datos de Clientes introducidos por los Usuarios: nombre de contacto, nombre de la empresa y dirección de correo, junto con el contenido de cada presupuesto.',
+          'Registros de firma creados cuando un Cliente acepta un presupuesto: nombre y cargo del firmante, la firma dibujada o escrita, la fecha y hora, la dirección IP y el agente de usuario del navegador, las opciones elegidas y un hash SHA-256 del documento aceptado. Las solicitudes de cambios (el comentario y un nombre opcional) se almacenan del mismo modo.',
+          'Actividad de los presupuestos: cuándo se abre por primera vez el enlace, cuántas veces se ha visto y desde qué dirección IP.',
+          'Datos técnicos: dirección IP, fecha y hora y acciones, con fines de seguridad, limitación de solicitudes y registro de auditoría. Las cookies de sesión se almacenan en nuestros servidores únicamente como hash.',
+          'Datos de facturación: plan, estado de la suscripción e identificadores de cliente y suscripción de Creem. No recibimos ni almacenamos números de tarjeta.',
+        ],
+      },
+      {
+        heading: '2. Cómo utilizamos los datos',
+        body: [
+          'Para prestar el Servicio: autenticar a los usuarios, entregar los enlaces, mostrar los presupuestos, registrar visitas y firmas, generar el certificado firmado y enviar las notificaciones relacionadas.',
+          'Para proteger el Servicio: prevenir abusos, investigar incidentes y mantener registros de auditoría.',
+          'Para facturar las suscripciones y cumplir obligaciones legales y fiscales.',
+          'No vendemos datos personales ni utilizamos los presupuestos o las firmas con fines publicitarios o para entrenar modelos de aprendizaje automático.',
+        ],
+      },
+      {
+        heading: '3. Cookies',
+        body: ['Solo utilizamos cookies esenciales: una cookie de sesión para mantener tu sesión iniciada y una cookie de preferencias que recuerda tu idioma (inglés, coreano, japonés o español). No utilizamos cookies publicitarias ni de seguimiento entre sitios.'],
+      },
+      {
+        heading: '4. Encargados del tratamiento',
+        body: [
+          'Hostinger (alojamiento de servidores y almacenamiento de datos), Cloudflare (distribución de red y protección contra DDoS), Creem (pagos, como comerciante registrado) y, cuando esté activado, un proveedor de envío de correos transaccionales.',
+          'Estos proveedores tratan los datos siguiendo nuestras instrucciones y pueden hacerlo fuera de tu país, con las garantías adecuadas.',
+        ],
+      },
+      {
+        heading: '5. Conservación',
+        body: [
+          'Los datos del espacio de trabajo, los presupuestos, los registros de firma y los registros de auditoría se conservan mientras el espacio de trabajo esté activo (los registros firmados sirven a ambas partes como prueba de un acuerdo) y se eliminan en un plazo de 30 días desde el cierre de la cuenta, salvo que la ley exija un periodo más largo.',
+          'Los registros de facturación se conservan durante el periodo que exija la normativa fiscal (por lo general, cinco años en Corea).',
+        ],
+      },
+      {
+        heading: '6. Seguridad',
+        body: ['El tráfico se cifra en tránsito (TLS). Los espacios de trabajo están aislados de forma lógica, los enlaces de los presupuestos están firmados criptográficamente y se pueden revocar, cada documento firmado tiene una huella SHA-256 que permite detectar cambios posteriores y los accesos quedan registrados.'],
+      },
+      {
+        heading: '7. Tus derechos',
+        body: [
+          `Puedes solicitar el acceso, la rectificación, la supresión o la exportación de tus datos personales, u oponerte a su tratamiento, escribiendo a ${E}. Respondemos en un plazo de 30 días.`,
+          'Si eres un Cliente que ha recibido o firmado un presupuesto, ponte primero en contacto con la organización que te lo envió; le ayudaremos a responder a tu solicitud.',
+        ],
+      },
+      { heading: '8. Cambios', body: ['Publicaremos cualquier cambio en esta página y actualizaremos la fecha indicada arriba. Los cambios importantes se notifican por correo a los propietarios de los espacios de trabajo.'] },
+      { heading: '9. Contacto', body: [`Responsable de privacidad: ${BUSINESS.representative}, ${E}.`] },
+    ],
+  },
+  refund: {
+    title: 'Política de reembolso',
+    intro: `Esta Política se aplica a las suscripciones de pago de QuoteSign (Pro y Business) vendidas por ${BUSINESS.name}. Los pagos los procesa Creem, nuestro comerciante registrado (merchant of record).`,
+    sections: [
+      {
+        heading: '1. Garantía de devolución de 14 días',
+        body: ['Si no te convence, solicita el reembolso en un plazo de 14 días desde tu primer pago de un plan de pago y te devolveremos el importe íntegro. Esta garantía se aplica una sola vez por espacio de trabajo.'],
+      },
+      {
+        heading: '2. Renovaciones',
+        body: ['Las suscripciones se renuevan mensualmente. Por lo general, los pagos de renovación no son reembolsables, pero si se te ha cobrado una renovación que no querías, escríbenos en un plazo de 7 días desde el cargo y te la reembolsaremos si no se han utilizado las funciones de pago en ese periodo.'],
+      },
+      {
+        heading: '3. Cancelación',
+        body: ['Puedes cancelar en cualquier momento desde el portal de clientes enlazado en la página de facturación. Tu plan sigue activo hasta el final del periodo ya pagado y, después, el espacio de trabajo pasa al plan Free. Al cancelar no se elimina ningún dato.'],
+      },
+      {
+        heading: '4. Problemas del servicio y cobros duplicados',
+        body: ['Si el Servicio no ha estado disponible de forma sustancial, o si se te ha cobrado dos veces o por error, te reembolsaremos el importe afectado con independencia de los plazos anteriores.'],
+      },
+      {
+        heading: '5. Cómo solicitar un reembolso',
+        body: [`Escribe a ${E} desde el correo de tu cuenta e indica el nombre del espacio de trabajo y la fecha del pago. Los reembolsos aprobados se devuelven al método de pago original, normalmente en un plazo de 5 a 10 días hábiles.`],
+      },
+      { heading: '6. Derechos legales', body: ['Nada de lo dispuesto en esta Política limita los derechos que te reconoce la normativa imperativa de protección de los consumidores.'] },
+    ],
+  },
+};
+
+const CONTENT: Record<Locale, Record<LegalDoc, LegalContent>> = { en, ko, ja, es };
+
+export function getLegal(doc: LegalDoc, locale: Locale): LegalContent {
   return CONTENT[locale][doc];
 }

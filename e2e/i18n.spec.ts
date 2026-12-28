@@ -11,6 +11,12 @@ const OVERVIEW: Texts = { en: 'Overview', ko: '개요', ja: '概要', es: 'Resum
 const NEW_QUOTE: Texts = { en: 'New quote', ko: '새 견적서', ja: '新しい見積書', es: 'Nuevo presupuesto' };
 const ACCEPT: Texts = { en: 'Accept & Sign', ko: '승인 및 서명', ja: '承認して署名', es: 'Aceptar y firmar' };
 const CERTIFICATE: Texts = { en: 'Certificate of Acceptance', ko: '서명 완료 확인서', ja: '承認証明書', es: 'Certificado de aceptación' };
+const LEGAL: Record<string, Texts> = {
+  '/terms': { en: 'Terms of Service', ko: '이용약관', ja: '利用規約', es: 'Términos del servicio' },
+  '/privacy': { en: 'Privacy Policy', ko: '개인정보처리방침', ja: 'プライバシーポリシー', es: 'Política de privacidad' },
+  '/refund': { en: 'Refund Policy', ko: '환불정책', ja: '返金ポリシー', es: 'Política de reembolso' },
+};
+const COOKIE_LANGUAGES: Texts = { en: 'English, Korean, Japanese or Spanish', ko: '영어/한국어/일본어/스페인어', ja: '英語、韓国語、日本語、スペイン語', es: 'inglés, coreano, japonés o español' };
 
 const h1 = (page: Page) => page.getByRole('heading', { level: 1 });
 const choose = (page: Page, lang: Lang) => page.getByTestId('lang-select').selectOption(lang);
@@ -159,16 +165,21 @@ test.describe('languages', () => {
     await cycle(portal, CERTIFICATE);
   });
 
-  test('legal pages stay in the English original', async ({ page }) => {
+  test('legal pages follow the language, including the title and the cookie notice', async ({ page }) => {
     await page.goto('/');
-    await choose(page, 'ja');
-    await expect(h1(page)).toHaveText(HERO.ja);
-    for (const [path, title] of [['/terms', 'Terms of Service'], ['/privacy', 'Privacy Policy'], ['/refund', 'Refund Policy']] as const) {
+    for (const [path, titles] of Object.entries(LEGAL)) {
       await page.goto(path);
-      await expect(h1(page)).toHaveText(title);
-      await expect(page).toHaveTitle(`${title} · QuoteSign`);
-      await expect(page.locator('article')).toHaveAttribute('lang', 'en');
-      await expect(page.locator('footer a[href="/terms"]')).toHaveText('利用規約');
+      await cycle(page, titles);
+      await expect(page).toHaveTitle(`${titles.es} · QuoteSign`);
+      await page.reload();
+      await expect(h1(page)).toHaveText(titles.es);
+      await choose(page, 'en');
+      await expect(h1(page)).toHaveText(titles.en);
+    }
+    await page.goto('/privacy');
+    for (const lang of LANGS) {
+      await choose(page, lang);
+      await expect(page.locator('article')).toContainText(COOKIE_LANGUAGES[lang]);
     }
   });
 });
@@ -199,7 +210,7 @@ test.describe('mobile (375px)', () => {
     };
 
     await page.goto('/');
-    await check(page, ['/', '/login', '/signup', '/terms']);
+    await check(page, ['/', '/login', '/signup', '/terms', '/privacy', '/refund']);
     await signup(page);
     const link = await sendQuote(page);
     const detail = page.url().split('?')[0]!;

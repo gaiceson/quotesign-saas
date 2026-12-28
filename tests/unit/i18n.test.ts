@@ -116,13 +116,29 @@ describe('locale helpers', () => {
 });
 
 describe('legal pages', () => {
-  it.each(DOCS)('%s exists in English and Korean with real content', (doc) => {
+  it.each(DOCS)('%s has the same sections and paragraphs in every language, translated', (doc) => {
     const e = getLegal(doc, 'en');
-    const k = getLegal(doc, 'ko');
     expect(e.sections.length).toBeGreaterThanOrEqual(5);
-    expect(k.sections.length).toBe(e.sections.length);
-    expect(k.title).toMatch(/[가-힣]/);
-    expect(e.title).not.toMatch(/[가-힣]/);
+    for (const l of TRANSLATED) {
+      const c = getLegal(doc, l);
+      expect(c.sections.map((s) => s.body.length), l).toEqual(e.sections.map((s) => s.body.length));
+      const [original, translated] = [leaves(e), leaves(c)];
+      translated.forEach((s, i) => {
+        expect(s.trim(), l).not.toBe('');
+        if (s !== '3. Cookies') expect(s, l).not.toBe(original[i]); // The same word in Spanish.
+      });
+    }
+    expect(getLegal(doc, 'ko').title).toMatch(/[가-힣]/);
+    expect(getLegal(doc, 'ja').title).toMatch(/[ぁ-んァ-ヶ一-龠]/);
+    for (const l of ['en', 'es'] as const) expect(getLegal(doc, l).title).not.toMatch(/[가-힣ぁ-んァ-ヶ一-龠]/);
+  });
+
+  it('names all four languages in the cookie section', () => {
+    const cookies = (l: Locale) => getLegal('privacy', l).sections[2]!.body.join();
+    expect(cookies('en')).toContain('English, Korean, Japanese or Spanish');
+    expect(cookies('ko')).toContain('영어/한국어/일본어/스페인어');
+    expect(cookies('ja')).toContain('英語、韓国語、日本語、スペイン語');
+    expect(cookies('es')).toContain('inglés, coreano, japonés o español');
   });
 
   it('carries the registered business details', () => {
@@ -135,11 +151,14 @@ describe('legal pages', () => {
     });
   });
 
-  it('states plan prices and the refund window consistently', () => {
-    expect(JSON.stringify(getLegal('terms', 'en'))).toMatch(/USD 49.*USD 99/s);
-    expect(JSON.stringify(getLegal('terms', 'ko'))).toMatch(/USD 49.*USD 99/s);
-    expect(JSON.stringify(getLegal('refund', 'en'))).toMatch(/14 days/);
-    expect(JSON.stringify(getLegal('refund', 'ko'))).toMatch(/14일/);
+  it('states prices, deadlines and the contact address identically in every language', () => {
+    for (const l of LOCALES) {
+      const text = (doc: LegalDoc) => JSON.stringify(getLegal(doc, l));
+      expect(text('terms'), l).toMatch(/USD 49.*USD 99.*30.*12/s);
+      expect(text('privacy'), l).toMatch(/SHA-256.*30/s);
+      expect(text('refund'), l).toMatch(/\b14.*\b7(?!\d).*5\D+10/s);
+      for (const doc of DOCS) expect(text(doc), `${l} ${doc}`).toContain(BUSINESS.email);
+    }
   });
 });
 
