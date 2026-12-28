@@ -100,7 +100,7 @@
     "logout": "Log out",
     "overview": "Overview",
     "quotes": "Quotes",
-    "audit": "Audit log",
+    "audit": "Activity",
     "billing": "Billing",
     "settings": "Settings"
   },
@@ -248,6 +248,7 @@
   "flash": {
     "saved": "Saved.",
     "created": "Draft saved.",
+    "sample": "This is your sample quote. Press “Preview as client” to see what your client sees. To try signing it, open the client link in a private window. When you are done, archive it to free the slot.",
     "sent": "Quote sent. Share the link below with your client.",
     "deleted": "Draft deleted.",
     "archived": "Quote archived. Its link no longer works.",
@@ -279,12 +280,34 @@
     "planUsage": "Plan usage",
     "usage": "active quotes used",
     "unlimited": "Unlimited",
-    "getStartedTitle": "Get started",
-    "getStarted": [
-      "Create a quote with your line items",
-      "Send the magic link to your client",
-      "Track views and collect the signature"
-    ]
+    "showSummary": "Show quote numbers (all zero for now)",
+    "onboarding": {
+      "title": "QuoteSign at a glance",
+      "intro": "Create a quote, send it to your client as a magic link, and see at a glance whether they have opened it and signed it.",
+      "steps": [
+        {
+          "title": "Create a quote",
+          "body": "Enter your items and prices. The total adds up by itself."
+        },
+        {
+          "title": "Send the magic link to your client",
+          "body": "Sending a quote creates a private link. Share it by email or chat."
+        },
+        {
+          "title": "See when they view and sign",
+          "body": "Your client opens the link and signs without an account. You see both here."
+        }
+      ],
+      "create": "Create your first quote",
+      "trySample": "Try a sample quote",
+      "sampleHint": "The sample is created in your workspace and is not emailed to anyone."
+    },
+    "sample": {
+      "tag": "Sample",
+      "client": "Jordan Lee",
+      "company": "Acme Inc.",
+      "terms": "50% on signature, 50% on delivery.\nTwo rounds of revisions are included."
+    }
   },
   "quotes": {
     "title": "Quotes",
@@ -411,10 +434,10 @@
     "clientEmailPlaceholder": "client@company.com"
   },
   "audit": {
-    "title": "Audit log",
+    "title": "Activity",
     "subtitle": "Every view, signature, revision request and change in this workspace.",
     "export": "Export CSV",
-    "exportLocked": "Audit log export is available on the Business plan.",
+    "exportLocked": "Activity export is available on the Business plan.",
     "when": "When (UTC)",
     "actor": "Actor",
     "action": "Action",

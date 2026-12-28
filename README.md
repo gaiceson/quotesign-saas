@@ -18,7 +18,7 @@ Send one link. The client opens it without an account, ticks the optional add-on
 | Client portal | Add-on toggles with real-time totals, Accept & Sign (canvas or typed), Request Revision with a comment. |
 | Signed certificate | Print / save-as-PDF page rendered from the snapshot stored at signing time, with an integrity check against the recorded hash. |
 | Tracking | Draft → Sent → Viewed → Accepted / Revision Requested / Expired; first-view time, view count and what happened to the client's email (delivered, pending, failed, cancelled, or email not set up). The list is paged, 50 quotes at a time. |
-| Audit log | Views, signatures, revision requests and edits, with actor and IP. CSV export on Business. |
+| Activity (audit log) | Views, signatures, revision requests and edits, with actor and IP. CSV export on Business. |
 | Billing | Creem checkout, in-place upgrades and a signed webhook with idempotent event handling; the plan is always read back from Creem. |
 | Languages | English by default; Korean, Japanese or Spanish with the header dropdown (cookie `lang`, backed up in localStorage; URLs do not change). Dictionaries are `locales/{en,ko,ja,es}.json`. A quote’s client language and the notification emails are English or Korean, as stored in the database. |
 

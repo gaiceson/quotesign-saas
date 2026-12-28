@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { Flash, type SearchParams } from '@/components/Flash';
+import { Onboarding } from '@/components/Onboarding';
 import { StatusBadge } from '@/components/StatusBadge';
 import { requireAuth } from '@/lib/auth/current';
 import { getDb } from '@/lib/db';
@@ -21,21 +22,8 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
   const limit = limitsFor(workspace).activeQuotes;
   const accepted = CURRENCIES.filter((c) => stats.acceptedValue[c]).map((c) => formatMoney(stats.acceptedValue[c]!, c));
 
-  return (
-    <div className="stack">
-      <header className="page-head row between">
-        <div>
-          <h1>{t.title}</h1>
-          <p className="muted">
-            {t.welcome}, {user.name}.
-          </p>
-        </div>
-        <Link href="/dashboard/quotes/new" className="btn">
-          + {d.quotes.new}
-        </Link>
-      </header>
-      <Flash d={d} params={await searchParams} />
-
+  const summary = (
+    <>
       <div className="stats">
         <div className="card stat">
           <div className="num" data-testid="stat-active">
@@ -102,45 +90,61 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
               <span style={{ width: `${Math.min(100, Math.round((stats.active / limit) * 100))}%` }} />
             </div>
           )}
-          {recent.length === 0 && (
-            <>
-              <h3 style={{ marginTop: 20 }}>{t.getStartedTitle}</h3>
-              <ol className="muted" style={{ margin: 0, paddingLeft: '1.2em' }}>
-                {t.getStarted.map((s) => (
-                  <li key={s}>{s}</li>
-                ))}
-              </ol>
-            </>
-          )}
         </section>
       </div>
+    </>
+  );
 
-      <section className="card">
-        <h2>{t.recent}</h2>
-        {recent.length === 0 ? (
-          <p className="empty">{t.recentEmpty}</p>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <tbody>
-                {recent.map((q) => (
-                  <tr key={q.id} data-testid="recent-row">
-                    <td className="mono">{q.number}</td>
-                    <td>
-                      <Link href={`/dashboard/quotes/${q.id}`}>{q.title}</Link>
-                      <div className="small muted">{q.client_company || q.client_name}</div>
-                    </td>
-                    <td>
-                      <StatusBadge d={d} status={q.display} />
-                    </td>
-                    <td className="num">{formatMoney(q.total, q.currency)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+  return (
+    <div className="stack">
+      <header className="page-head row between">
+        <div>
+          <h1>{t.title}</h1>
+          <p className="muted">
+            {t.welcome}, {user.name}.
+          </p>
+        </div>
+        <Link href="/dashboard/quotes/new" className="btn">
+          + {d.quotes.new}
+        </Link>
+      </header>
+      <Flash d={d} params={await searchParams} />
+
+      {recent.length === 0 ? (
+        <>
+          <Onboarding d={d} />
+          <details className="summary" data-testid="empty-summary">
+            <summary>{t.showSummary}</summary>
+            <div className="stack">{summary}</div>
+          </details>
+        </>
+      ) : (
+        <>
+          {summary}
+          <section className="card">
+            <h2>{t.recent}</h2>
+            <div className="table-wrap">
+              <table>
+                <tbody>
+                  {recent.map((q) => (
+                    <tr key={q.id} data-testid="recent-row">
+                      <td className="mono">{q.number}</td>
+                      <td>
+                        <Link href={`/dashboard/quotes/${q.id}`}>{q.title}</Link>
+                        <div className="small muted">{q.client_company || q.client_name}</div>
+                      </td>
+                      <td>
+                        <StatusBadge d={d} status={q.display} />
+                      </td>
+                      <td className="num">{formatMoney(q.total, q.currency)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
     </div>
   );
 }

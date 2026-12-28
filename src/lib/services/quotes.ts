@@ -9,11 +9,13 @@ import { limitsFor } from '../plans';
 import { withCurrentPlan } from '../billing/entitlement';
 import { computeTotals, defaultSelection, lineTotal, MAX_ITEMS, MAX_LINE_TOTAL, MAX_QUANTITY_MILLI, type DiscountType, type ItemKind, type Totals } from '../quote-math';
 import { hit } from '../rate-limit';
+import { getDict } from '../i18n';
+import { sampleQuoteInput } from '../sample-quote';
 import { getSecret, parseQuoteToken, signQuoteToken, verifyQuoteToken } from '../tokens';
 import { normalizeEmail, optionalText, requireText, toLocale } from '../validate';
 import { CLIENT_LINK, queueEmail, refreshPendingEmail } from '../email/send';
 import type { EmailVars } from '../email/templates';
-import type { Actor, DisplayStatus, StoredLocale, QuoteItemRow, QuoteRow, RevisionRow, SignatureRow, WorkspaceRow } from '../types';
+import type { Actor, DisplayStatus, Locale, StoredLocale, QuoteItemRow, QuoteRow, RevisionRow, SignatureRow, WorkspaceRow } from '../types';
 
 // ── Links ────────────────────────────────────────────────────────────
 
@@ -400,6 +402,23 @@ export function createQuote(db: Db, workspace: WorkspaceRow, actor: Actor, input
       logAudit(db, { workspaceId: workspace.id, actor, action: 'quote.created', entityType: 'quote', entityId: quote.id, detail: `${quote.number} · ${quote.title} → ${quote.client_name}`, now });
       if (opts.send) dispatch(db, workspace, actor, quote.id, now);
       return quote.id;
+    })
+    .immediate();
+}
+
+/**
+ * One-click example for a workspace without quotes: a sent quote with a working
+ * client link and nobody to email. If there is a quote already (a double click,
+ * an outdated page) nothing is created and the latest quote is returned.
+ */
+export function createSampleQuote(db: Db, workspace: WorkspaceRow, actor: Actor, locale: Locale, now: number = Date.now()): { id: string; created: boolean } {
+  const today = todayIso(now);
+  return db
+    .transaction(() => {
+      const [latest] = listQuotes(db, workspace.id, 'all', today, 1);
+      if (latest) return { id: latest.id, created: false };
+      const input = sampleQuoteInput(getDict(locale), locale, { addons: limitsFor(workspace, now).addons, today });
+      return { id: createQuote(db, workspace, actor, input, { send: true, now }), created: true };
     })
     .immediate();
 }

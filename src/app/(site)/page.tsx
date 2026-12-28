@@ -1,18 +1,13 @@
 import Link from 'next/link';
 import { PricingCards } from '@/components/PricingCards';
 import { getI18n } from '@/lib/i18n/server';
-import { formatMoney, type Currency } from '@/lib/money';
-
-/** Static illustration of a quote: [line prices], [add-on price, ticked?]. */
-const SAMPLE: Record<'en' | 'ko', { currency: Currency; lines: number[]; addons: [number, boolean][] }> = {
-  en: { currency: 'USD', lines: [240_000, 380_000, 920_000], addons: [[45_000, true], [150_000, false]] },
-  ko: { currency: 'KRW', lines: [3_000_000, 4_500_000, 11_000_000], addons: [[550_000, true], [1_800_000, false]] },
-};
+import { formatMoney } from '@/lib/money';
+import { sampleAmounts } from '@/lib/sample-quote';
 
 export default async function LandingPage() {
   const { d, locale } = await getI18n();
   const l = d.landing;
-  const s = SAMPLE[locale === 'ko' ? 'ko' : 'en'];
+  const s = sampleAmounts(locale);
   const total = s.lines.reduce((a, b) => a + b, 0) + s.addons.reduce((a, [price, on]) => a + (on ? price : 0), 0);
   return (
     <>

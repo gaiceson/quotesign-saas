@@ -100,7 +100,7 @@
     "logout": "Cerrar sesión",
     "overview": "Resumen",
     "quotes": "Presupuestos",
-    "audit": "Registro de auditoría",
+    "audit": "Actividad",
     "billing": "Facturación",
     "settings": "Ajustes"
   },
@@ -248,6 +248,7 @@
   "flash": {
     "saved": "Guardado.",
     "created": "Borrador guardado.",
+    "sample": "Este es tu presupuesto de ejemplo. Pulsa «Ver como cliente» para ver lo que verá tu cliente. Para probar la firma, abre el enlace del cliente en una ventana privada. Cuando termines, archívalo para que no cuente en tu límite.",
     "sent": "Presupuesto enviado. Comparte el enlace de abajo con tu cliente.",
     "deleted": "Borrador eliminado.",
     "archived": "Presupuesto archivado. Su enlace ya no funciona.",
@@ -279,12 +280,34 @@
     "planUsage": "Uso del plan",
     "usage": "presupuestos activos en uso",
     "unlimited": "Ilimitado",
-    "getStartedTitle": "Primeros pasos",
-    "getStarted": [
-      "Crea un presupuesto con tus partidas",
-      "Envía el enlace mágico a tu cliente",
-      "Sigue las visitas y consigue la firma"
-    ]
+    "showSummary": "Mostrar las cifras (por ahora, todas a cero)",
+    "onboarding": {
+      "title": "QuoteSign de un vistazo",
+      "intro": "Crea un presupuesto, envíalo a tu cliente con un enlace mágico y comprueba de un vistazo si lo ha abierto y firmado.",
+      "steps": [
+        {
+          "title": "Crea un presupuesto",
+          "body": "Añade las partidas y los precios. El total se calcula solo."
+        },
+        {
+          "title": "Envía el enlace mágico a tu cliente",
+          "body": "Al enviar el presupuesto se crea un enlace privado. Compártelo por correo o chat."
+        },
+        {
+          "title": "Comprueba las visitas y la firma",
+          "body": "Tu cliente abre el enlace y firma sin crear una cuenta. Aquí verás cuándo lo hace."
+        }
+      ],
+      "create": "Crear el primer presupuesto",
+      "trySample": "Probar con un ejemplo",
+      "sampleHint": "El ejemplo se crea solo en tu espacio de trabajo y no se envía por correo a nadie."
+    },
+    "sample": {
+      "tag": "Ejemplo",
+      "client": "María García",
+      "company": "Estudio Ejemplo, S. L.",
+      "terms": "50 % a la firma y 50 % a la entrega.\nIncluye dos rondas de cambios."
+    }
   },
   "quotes": {
     "title": "Presupuestos",
@@ -411,10 +434,10 @@
     "clientEmailPlaceholder": "client@company.com"
   },
   "audit": {
-    "title": "Registro de auditoría",
+    "title": "Actividad",
     "subtitle": "Todas las visitas, firmas, solicitudes de cambios y modificaciones de este espacio de trabajo.",
     "export": "Exportar CSV",
-    "exportLocked": "La exportación del registro de auditoría está disponible en el plan Business.",
+    "exportLocked": "La exportación de la actividad está disponible en el plan Business.",
     "when": "Fecha (UTC)",
     "actor": "Autor",
     "action": "Acción",

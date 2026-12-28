@@ -66,7 +66,7 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
 
       <section className="card">
         {rows.length === 0 ? (
-          <p className="empty">{t.empty}</p>
+          <p className="empty">{filter === 'all' ? d.dash.recentEmpty : t.empty}</p>
         ) : (
           <div className="table-wrap">
             <table>

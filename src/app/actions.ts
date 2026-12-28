@@ -14,13 +14,13 @@ import { actorOf, clearSessionCookie, requestIp, requireAuth, SESSION_COOKIE, se
 import { createSession, destroySession, login, signup } from '@/lib/services/auth';
 import { completeLink, OAUTH_LINK_COOKIE } from '@/lib/services/oauth';
 import { hostCookie } from '@/lib/cookies';
-import { archiveQuote, createQuote, deleteDraft, duplicateQuote, regenerateLink, resendQuoteEmail, sendQuote, updateQuote, type QuoteInput } from '@/lib/services/quotes';
+import { archiveQuote, createQuote, createSampleQuote, deleteDraft, duplicateQuote, regenerateLink, resendQuoteEmail, sendQuote, updateQuote, type QuoteInput } from '@/lib/services/quotes';
 import { MAX_LOGO_BYTES, renameWorkspace, updateBranding } from '@/lib/services/branding';
 import { startPlanChange } from '@/lib/billing/webhook';
 import { emailDeliveryEnabled } from '@/lib/email/send';
 import { isStoredLocale } from '@/lib/i18n';
 
-type FlashKey = 'saved' | 'created' | 'sent' | 'deleted' | 'archived' | 'regenerated' | 'emailed' | 'duplicated' | 'upgraded' | 'restored' | 'savedNewLink' | 'emailNotConfigured' | 'languageSaved';
+type FlashKey = 'saved' | 'created' | 'sample' | 'sent' | 'deleted' | 'archived' | 'regenerated' | 'emailed' | 'duplicated' | 'upgraded' | 'restored' | 'savedNewLink' | 'emailNotConfigured' | 'languageSaved';
 
 function withParam(path: string, key: 'ok' | 'error', value: string): string {
   return `${path}${path.includes('?') ? '&' : '?'}${key}=${encodeURIComponent(value)}`;
@@ -122,6 +122,16 @@ export async function saveQuoteAction(_prev: SaveQuoteState, form: FormData): Pr
   });
   if (!res.ok) return { error: res.code };
   done(quotePage(res.value.id), send ? 'sent' : res.value.linkReplaced ? 'savedNewLink' : id ? 'saved' : 'created');
+}
+
+export async function createSampleQuoteAction(): Promise<void> {
+  const ctx = await requireAuth();
+  const actor = await actorOf(ctx);
+  const locale = await getLocale();
+  const res = await attempt(() => createSampleQuote(getDb(), ctx.workspace, actor, locale));
+  if (!res.ok) fail('/dashboard', res.code);
+  if (!res.value.created) redirect(quotePage(res.value.id));
+  done(quotePage(res.value.id), 'sample');
 }
 
 async function quoteAction(form: FormData, flash: FlashKey, run: (quoteId: string) => void): Promise<never> {
