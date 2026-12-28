@@ -1012,6 +1012,11 @@ details > summary {
 }
 
 @media (max-width: 720px) {
+  /* A long label with a large total must wrap rather than widen the page. */
+  .btn {
+    max-width: 100%;
+    white-space: normal;
+  }
   /* Logo and language on the first line, the links below. */
   .site-header .wrap {
     gap: 8px 14px;
