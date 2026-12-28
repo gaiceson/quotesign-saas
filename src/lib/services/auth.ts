@@ -7,7 +7,7 @@ import { logAudit } from '../audit';
 import { sha256Hex } from '../tokens';
 import { normalizeEmail, requireText } from '../validate';
 import { dummyHash, hashPassword, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, verifyPassword } from '../auth/password';
-import type { AuthContext, Locale, UserRow, WorkspaceRow } from '../types';
+import type { AuthContext, StoredLocale, UserRow, WorkspaceRow } from '../types';
 import { withCurrentPlan } from '../billing/entitlement';
 
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -17,7 +17,7 @@ export interface SignupInput {
   password: unknown;
   name: unknown;
   workspaceName: unknown;
-  locale: Locale;
+  locale: StoredLocale;
 }
 
 /**

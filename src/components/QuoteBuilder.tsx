@@ -3,10 +3,10 @@
 import Link from 'next/link';
 import { useActionState, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { saveQuoteAction, type SaveQuoteState } from '@/app/actions';
-import type { Dict } from '@/lib/i18n';
 import { CURRENCIES, formatMoney, parseDecimal, parseMoney, type Currency } from '@/lib/money';
 import { computeTotals, lineTotal, MAX_ITEMS, type DiscountType, type ItemKind } from '@/lib/quote-math';
 import type { QuoteFormValues } from '@/lib/services/quotes';
+import { useI18n } from './I18nProvider';
 
 interface Row {
   key: number;
@@ -26,8 +26,6 @@ const INITIAL: SaveQuoteState = { error: null };
  * re-validates and recomputes everything.
  */
 export function QuoteBuilder({
-  t,
-  errors,
   initial,
   quoteId,
   isDraft,
@@ -35,8 +33,6 @@ export function QuoteBuilder({
   today,
   cancelHref,
 }: {
-  t: Dict['builder'];
-  errors: Dict['errors'];
   initial: QuoteFormValues;
   quoteId?: string;
   isDraft: boolean;
@@ -44,6 +40,8 @@ export function QuoteBuilder({
   today: string;
   cancelHref: string;
 }) {
+  const { d } = useI18n();
+  const t = d.builder;
   const [state, formAction, pending] = useActionState(saveQuoteAction, INITIAL);
   const nextKey = useRef(initial.items.length);
   const [rows, setRows] = useState<Row[]>(() => initial.items.map((it, key) => ({ ...it, key })));
@@ -121,7 +119,7 @@ export function QuoteBuilder({
 
       {state.error && (
         <p className="flash flash-error" role="alert" data-testid="flash-error">
-          {errors[state.error]}
+          {d.errors[state.error]}
         </p>
       )}
 

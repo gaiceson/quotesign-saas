@@ -1,22 +1,27 @@
 import type { Locale } from '../types';
-import { en, type Dict } from './en';
-import { ko } from './ko';
+import type { ErrorCode } from '../errors';
+import type { AuditAction } from '../audit';
+import type { DisplayStatus } from '../types';
+import en from '../../../locales/en.json';
+import es from '../../../locales/es.json';
+import ja from '../../../locales/ja.json';
+import ko from '../../../locales/ko.json';
 
-export const LOCALES: readonly Locale[] = ['en', 'ko'];
-export const DEFAULT_LOCALE: Locale = 'en';
-export const LOCALE_COOKIE = 'qs_lang';
+export * from './config';
 
-export function isLocale(v: unknown): v is Locale {
-  return v === 'en' || v === 'ko';
-}
+/** English defines the keys; a language that misses one does not compile. */
+export type Dict = typeof en & {
+  errors: Record<ErrorCode, string>;
+  status: Record<DisplayStatus, string>;
+  auditActions: Record<AuditAction, string>;
+  billing: { statuses: Record<string, string> };
+};
 
-const DICTS: Record<Locale, Dict> = { en, ko };
+const DICTS: Record<Locale, Dict> = { en, ko, ja, es };
 
 export function getDict(locale: Locale): Dict {
   return DICTS[locale];
 }
-
-export type { Dict };
 
 /** Only same-site absolute paths are valid redirect targets (blocks `//evil.com`, `/\evil.com`, schemes). */
 export function safeNextPath(raw: string | null | undefined, fallback = '/'): string {

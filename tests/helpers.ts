@@ -5,7 +5,7 @@ import type { Plan } from '@/lib/plans';
 import { getWorkspace, signup } from '@/lib/services/auth';
 import { acceptQuote, type AcceptInput } from '@/lib/services/portal';
 import { createQuote, getQuoteDetail, quotePath, type QuoteDetail, type QuoteInput } from '@/lib/services/quotes';
-import type { Actor, Locale, UserRow, WorkspaceRow } from '@/lib/types';
+import type { Actor, StoredLocale, UserRow, WorkspaceRow } from '@/lib/types';
 
 export function testDb(): Db {
   return openDb(':memory:');
@@ -124,7 +124,7 @@ export interface Tenant {
   actor: Actor;
 }
 
-export async function makeTenant(db: Db, opts: { plan?: Plan; locale?: Locale; name?: string } = {}): Promise<Tenant> {
+export async function makeTenant(db: Db, opts: { plan?: Plan; locale?: StoredLocale; name?: string } = {}): Promise<Tenant> {
   seq += 1;
   const email = `owner${seq}@example.com`;
   const { userId, workspaceId } = await signup(db, { email, password: 'correct horse battery', name: `Owner ${seq}`, workspaceName: opts.name ?? `Workspace ${seq}`, locale: opts.locale ?? 'en' });
@@ -176,7 +176,7 @@ export interface Scenario extends Tenant {
 }
 
 /** A tenant with one quote that has been sent to the client (Business tenants also get the two add-ons). */
-export async function makeScenario(db: Db, opts: { plan?: Plan; locale?: Locale; input?: Partial<QuoteInput>; send?: boolean } = {}): Promise<Scenario> {
+export async function makeScenario(db: Db, opts: { plan?: Plan; locale?: StoredLocale; input?: Partial<QuoteInput>; send?: boolean } = {}): Promise<Scenario> {
   const t = await makeTenant(db, opts);
   const base = quoteInput(opts.input);
   const input = opts.plan === 'business' && !opts.input?.items ? { ...base, items: [...(base.items as unknown[]), ...ADDONS] } : base;

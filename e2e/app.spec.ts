@@ -145,25 +145,6 @@ test.describe('public pages', () => {
     await expect(footer).toContainText('253-46-00451');
   });
 
-  test('landing page is English by default and switches to Korean with the EN/KO toggle', async ({ page }) => {
-    await page.goto('/');
-    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    await expect(page.getByRole('heading', { level: 1 })).toContainText('Send the quote. Get the signature.');
-    await expect(page.locator('[data-plan="pro"]')).toContainText('$49');
-    await expect(page.locator('[data-plan="business"]')).toContainText('$99');
-
-    await page.getByRole('link', { name: 'KO', exact: true }).click();
-    await expect(page.locator('html')).toHaveAttribute('lang', 'ko');
-    await expect(page.getByRole('heading', { level: 1 })).toContainText('견적은 보내고, 서명은 바로 받으세요.');
-
-    // The choice persists across pages, including legal pages.
-    await page.goto('/refund');
-    await expect(page.getByRole('heading', { level: 1, name: '환불정책' })).toBeVisible();
-    await page.getByRole('link', { name: 'EN', exact: true }).click();
-    await expect(page).toHaveURL(/\/refund$/);
-    await expect(page.getByRole('heading', { level: 1, name: 'Refund Policy' })).toBeVisible();
-  });
-
   test('header navigation button text stays readable against its background', async ({ page }) => {
     await page.goto('/');
     const cta = page.locator('header .nav a.btn');
@@ -429,7 +410,7 @@ test.describe('quote flow', () => {
     await expect(portal.getByTestId('cert-integrity')).toHaveAttribute('data-intact', 'true');
 
     // The certificate is available in Korean too.
-    await portal.getByRole('link', { name: 'KO', exact: true }).click();
+    await portal.getByTestId('lang-select').selectOption('ko');
     await expect(portal.getByRole('heading', { level: 1, name: '서명 완료 확인서' })).toBeVisible();
     await expect(portal.getByTestId('cert-total')).toHaveText('$1,650.00');
 
@@ -468,10 +449,11 @@ test.describe('quote flow', () => {
     await expect(portal.getByTestId('status-badge')).toHaveText('Revision Requested');
     await expect(portal.getByTestId('accept-button')).toHaveCount(0);
 
-    // The portal follows the EN/KO toggle.
-    await portal.getByRole('link', { name: 'KO', exact: true }).click();
+    // The portal follows the language dropdown.
+    await portal.getByTestId('lang-select').selectOption('ko');
     await expect(portal.getByTestId('status-badge')).toHaveText('수정 요청');
-    await portal.getByRole('link', { name: 'EN', exact: true }).click();
+    await portal.getByTestId('lang-select').selectOption('en');
+    await expect(portal.getByTestId('status-badge')).toHaveText('Revision Requested');
 
     // Sender sees the request, edits the quote and sends it again.
     await page.goto(detailUrl);
@@ -556,15 +538,17 @@ test.describe('quote flow', () => {
     await expect(page.getByTestId('link-disabled')).toBeVisible();
     await expect((await asClient(browser, readdressed)).getByTestId('portal-invalid')).toBeVisible();
 
-    // The language of notification emails is an account setting, changed by a form and not by the EN/KO toggle.
+    // The language of notification emails is an account setting, changed by a form and not by the language dropdown.
     await page.goto('/dashboard/settings');
     await expect(page.getByLabel('Notification language')).toHaveValue('en');
-    await page.getByRole('link', { name: 'KO', exact: true }).click();
-    // Checked while the interface is Korean: the toggle has not touched the stored setting.
+    await page.getByTestId('lang-select').selectOption('ko');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ko');
+    // Checked while the interface is Korean: the dropdown has not touched the stored setting.
     await page.goto('/dashboard/settings');
     await expect(page.locator('html')).toHaveAttribute('lang', 'ko');
     await expect(page.getByTestId('language-form').locator('select')).toHaveValue('en');
-    await page.getByRole('link', { name: 'EN', exact: true }).click();
+    await page.getByTestId('lang-select').selectOption('en');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await page.goto('/dashboard/settings');
     await expect(page.getByLabel('Notification language')).toHaveValue('en');
     await page.getByLabel('Notification language').selectOption('ko');

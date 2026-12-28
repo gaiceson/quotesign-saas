@@ -4,6 +4,7 @@ import { addDays, todayIso } from '@/lib/dates';
 import { getI18n } from '@/lib/i18n/server';
 import { limitsFor } from '@/lib/plans';
 import type { QuoteFormValues } from '@/lib/services/quotes';
+import { toLocale } from '@/lib/validate';
 
 export default async function NewQuotePage() {
   const { workspace } = await requireAuth();
@@ -14,7 +15,7 @@ export default async function NewQuotePage() {
     clientName: '',
     clientCompany: '',
     clientEmail: '',
-    locale,
+    locale: toLocale(locale),
     currency: locale === 'ko' ? 'KRW' : 'USD',
     taxRate: '',
     discountType: 'none',
@@ -29,7 +30,7 @@ export default async function NewQuotePage() {
       <header className="page-head">
         <h1>{d.builder.newTitle}</h1>
       </header>
-      <QuoteBuilder t={d.builder} errors={d.errors} initial={initial} isDraft addonsAllowed={limitsFor(workspace).addons} today={today} cancelHref="/dashboard/quotes" />
+      <QuoteBuilder initial={initial} isDraft addonsAllowed={limitsFor(workspace).addons} today={today} cancelHref="/dashboard/quotes" />
     </div>
   );
 }

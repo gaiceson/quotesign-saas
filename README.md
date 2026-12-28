@@ -6,7 +6,7 @@ Send one link. The client opens it without an account, ticks the optional add-on
 
 - Production URL: `https://quotesign.aiautodeck.com` (Cloudflare Tunnel → `localhost:3902`)
 - Stack: Next.js 16 (App Router) · React 19 · TypeScript · SQLite (`better-sqlite3`) · Node 22
-- Languages: English (default) and Korean, switched with the EN/KO toggle — UI, errors, emails and legal pages
+- Languages: English (default), Korean, Japanese and Spanish, switched with the dropdown in every header. Emails are sent in English or Korean; the legal pages are in English only
 
 ## Features
 
@@ -20,7 +20,7 @@ Send one link. The client opens it without an account, ticks the optional add-on
 | Tracking | Draft → Sent → Viewed → Accepted / Revision Requested / Expired; first-view time, view count and what happened to the client's email (delivered, pending, failed, cancelled, or email not set up). The list is paged, 50 quotes at a time. |
 | Audit log | Views, signatures, revision requests and edits, with actor and IP. CSV export on Business. |
 | Billing | Creem checkout, in-place upgrades and a signed webhook with idempotent event handling; the plan is always read back from Creem. |
-| Languages | English by default, Korean with the EN/KO toggle (a cookie). The language of notification emails to the account is set separately under Settings. |
+| Languages | English by default; Korean, Japanese or Spanish with the header dropdown (cookie `lang`, backed up in localStorage; URLs do not change). Dictionaries are `locales/{en,ko,ja,es}.json`. A quote’s client language and the notification emails are English or Korean, as stored in the database. |
 
 ### Plans
 
@@ -160,7 +160,7 @@ What the upgrade from the first release does to existing data, on purpose:
 - Magic links are HMAC-signed and verified in constant time, and the `quotes` table stores no token. The link is not stored in `email_outbox` either, whatever the email driver: the stored body holds a placeholder, and the link valid at that moment is filled in when the email is delivered. An email that is still waiting is re-checked at delivery and dropped if the quote was archived, deleted, signed, expired, re-addressed or already covered by a newer email; it is updated, not dropped, when only the quote's content or the workspace name changed. Outbox rows are deleted after 90 days. Changing the client's name, company or email on a sent quote issues a new link, revokes the old one and starts view tracking over; revision comments of the earlier recipient stay visible to the workspace only. Client pages are `noindex`, `no-store` and use `Referrer-Policy: same-origin`.
 - Signature images and logos are validated structurally, not by their first bytes: PNG chunk checksums, header fields and the inflated pixel data must be consistent (JPEG: quantisation and Huffman tables, exactly one supported frame header, at least one scan with data, and the end marker as the last bytes; indexed PNGs need a valid palette), with size and dimension caps and nothing allowed after the end of the image. The test suite cross-checks the validator against a real decoder. A logo must in addition decode completely in a real decoder (libvips via `sharp`, a runtime dependency), which catches picture data that is cut off or overwritten inside an otherwise well-formed file. JPEG has no checksums, so damage that still happens to decode cannot be told from a picture by anyone. A signature must contain visible ink: an untouched canvas, white or transparent strokes and a stray dot are rejected, and so is any PNG whose transparency is not in the pixels themselves (palette or `tRNS`).
 - A plan granted by billing always has an end date taken from Creem, so a lost cancellation webhook cannot leave a workspace on a paid plan forever. A webhook, even a correctly signed one that is replayed, cannot grant more than Creem itself reports for that subscription. A subscription is bound to one workspace, the one its checkout named; the customer's identity is never used to pick one. See *Creem* above.
-- The EN/KO toggle is a `GET` and only sets a cookie; it never changes account data.
+- The language dropdown (and `GET /api/lang`) only sets a cookie; it never changes account data.
 - Money is stored as integer minor units; quantities in thousandths; rates in basis points. Totals are computed by the same pure module on server and client, and the server never trusts client totals.
 - A quote can be accepted once. Editing a quote — or renaming the workspace that issued it — bumps its revision, and a signing or revision form from an older revision is rejected.
 - The signed certificate stays available to the seller from the dashboard after the quote is archived (archiving disables the client link).

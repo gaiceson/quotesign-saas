@@ -1,9 +1,9 @@
 'use client';
 
 import { useMemo, useState, type FormEvent } from 'react';
-import type { Dict } from '@/lib/i18n';
 import { formatMoney, formatPercent, formatQuantity, type Currency } from '@/lib/money';
 import { computeTotals, lineTotal, type ItemKind, type Pricing } from '@/lib/quote-math';
+import { useI18n } from './I18nProvider';
 import { SignaturePad } from './SignaturePad';
 
 export interface PortalItem {
@@ -27,8 +27,6 @@ export type PortalMode = 'open' | 'preview' | 'expired' | 'locked';
 const SIGN_FORM = 'sign-form';
 
 export function QuotePortal({
-  t,
-  signatureRequired,
   token,
   revision,
   mode,
@@ -38,8 +36,6 @@ export function QuotePortal({
   terms,
   defaultSigner,
 }: {
-  t: Dict['portal'];
-  signatureRequired: string;
   token: string;
   revision: number;
   mode: PortalMode;
@@ -49,6 +45,8 @@ export function QuotePortal({
   terms: string;
   defaultSigner: string;
 }) {
+  const { d } = useI18n();
+  const t = d.portal;
   const [selected, setSelected] = useState<Set<string>>(() => new Set(items.filter((i) => i.kind === 'addon' && i.selected).map((i) => i.id)));
   const [signMode, setSignMode] = useState<'drawn' | 'typed'>('drawn');
   const [hasInk, setHasInk] = useState(false);
@@ -212,7 +210,7 @@ export function QuotePortal({
             )}
             {signError && (
               <p className="flash flash-error" role="alert" data-testid="sign-error">
-                {signatureRequired}
+                {d.errors.signature_required}
               </p>
             )}
 

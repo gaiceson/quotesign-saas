@@ -201,8 +201,12 @@ describe('GET /api/lang', () => {
     const res = await visit('l=ko&next=/dashboard/quotes');
     expect(res.status).toBe(303);
     expect(res.headers.get('location')).toBe('/dashboard/quotes');
-    expect(res.headers.get('set-cookie')).toMatch(/=ko; Path=\/; Max-Age=31536000; SameSite=Lax; Secure$/);
+    expect(res.headers.get('set-cookie')).toMatch(/^lang=ko; Path=\/; Max-Age=31536000; SameSite=Lax; Secure$/);
     expect(userLocale()).toBe(before);
+  });
+
+  it.each(['en', 'ko', 'ja', 'es'])('accepts %s', async (l) => {
+    expect((await visit(`l=${l}&next=/`)).headers.get('set-cookie')).toContain(`lang=${l};`);
   });
 
   it('ignores unknown languages and off-site return addresses', async () => {

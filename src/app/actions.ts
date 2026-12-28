@@ -8,14 +8,14 @@ import { AppError, attempt, type ErrorCode } from '@/lib/errors';
 import { getLocale } from '@/lib/i18n/server';
 import { hit } from '@/lib/rate-limit';
 import { isPaidPlan } from '@/lib/plans';
-import { field } from '@/lib/validate';
+import { field, toLocale } from '@/lib/validate';
 import { actorOf, clearSessionCookie, requestIp, requireAuth, SESSION_COOKIE, setSessionCookie } from '@/lib/auth/current';
 import { createSession, destroySession, login, signup } from '@/lib/services/auth';
 import { archiveQuote, createQuote, deleteDraft, duplicateQuote, regenerateLink, resendQuoteEmail, sendQuote, updateQuote, type QuoteInput } from '@/lib/services/quotes';
 import { MAX_LOGO_BYTES, renameWorkspace, updateBranding } from '@/lib/services/branding';
 import { startPlanChange } from '@/lib/billing/webhook';
 import { emailDeliveryEnabled } from '@/lib/email/send';
-import { isLocale } from '@/lib/i18n';
+import { isStoredLocale } from '@/lib/i18n';
 
 type FlashKey = 'saved' | 'created' | 'sent' | 'deleted' | 'archived' | 'regenerated' | 'emailed' | 'duplicated' | 'upgraded' | 'restored' | 'savedNewLink' | 'emailNotConfigured' | 'languageSaved';
 
@@ -40,7 +40,7 @@ const quotePage = (id: string) => `/dashboard/quotes/${encodeURIComponent(id)}`;
 export async function signupAction(form: FormData): Promise<void> {
   const db = getDb();
   if (!hit(db, 'signupIp', await requestIp()).ok) fail('/signup', 'rate_limited');
-  const locale = await getLocale();
+  const locale = toLocale(await getLocale());
   const res = await attempt(() =>
     signup(db, { email: field(form, 'email'), password: field(form, 'password'), name: field(form, 'name'), workspaceName: field(form, 'workspaceName'), locale }),
   );
@@ -193,7 +193,7 @@ export async function renameWorkspaceAction(form: FormData): Promise<void> {
 export async function updateNotificationLanguageAction(form: FormData): Promise<void> {
   const ctx = await requireAuth();
   const locale = field(form, 'locale');
-  if (!isLocale(locale)) fail('/dashboard/settings', 'invalid_input');
+  if (!isStoredLocale(locale)) fail('/dashboard/settings', 'invalid_input');
   getDb().prepare('UPDATE users SET locale = ? WHERE id = ?').run(locale, ctx.user.id);
   done('/dashboard/settings', 'languageSaved');
 }

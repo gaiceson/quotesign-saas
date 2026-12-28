@@ -3,7 +3,8 @@ import type { CSSProperties } from 'react';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { Flash, type SearchParams } from '@/components/Flash';
-import { LangToggle } from '@/components/LangToggle';
+import { I18nProvider } from '@/components/I18nProvider';
+import { LangSelect } from '@/components/LangSelect';
 import { CertificateView } from '@/components/CertificateView';
 import { PrintButton } from '@/components/PrintButton';
 import { getDb } from '@/lib/db';
@@ -32,30 +33,30 @@ export default async function CertificatePage({ params, searchParams }: { params
   const accent = branding.color ? ({ '--portal-accent': branding.color } as CSSProperties) : undefined;
 
   return (
-    <div className="portal certificate" style={accent} lang={locale}>
-      <header className="portal-head">
-        <div className="narrow">
-          {/* eslint-disable-next-line @next/next/no-img-element -- tenant logo served from a token-authorised route */}
-          {branding.hasLogo && <img src={`/api/q/${token}/logo`} alt="" />}
-          <span className="portal-org">{snap.seller.name}</span>
-          <span className="grow" />
-          <span className="no-print">
-            <LangToggle locale={locale} label={d.common.language} />
-          </span>
-        </div>
-      </header>
+    <I18nProvider locale={locale} d={d}>
+      <div className="portal certificate" style={accent} lang={locale}>
+        <header className="portal-head">
+          <div className="narrow">
+            {/* eslint-disable-next-line @next/next/no-img-element -- tenant logo served from a token-authorised route */}
+            {branding.hasLogo && <img src={`/api/q/${token}/logo`} alt="" />}
+            <span className="portal-org">{snap.seller.name}</span>
+            <span className="grow" />
+            <LangSelect />
+          </div>
+        </header>
 
-      <main id="main" className="narrow stack" style={{ padding: '28px 0 48px' }}>
-        <div className="no-print">
-          <Flash d={d} params={await searchParams} />
-        </div>
-        <div className="row between no-print">
-          <Link href={`/q/${token}`}>← {t.backToQuote}</Link>
-          <PrintButton label={t.print} />
-        </div>
+        <main id="main" className="narrow stack" style={{ padding: '28px 0 48px' }}>
+          <div className="no-print">
+            <Flash d={d} params={await searchParams} />
+          </div>
+          <div className="row between no-print">
+            <Link href={`/q/${token}`}>← {t.backToQuote}</Link>
+            <PrintButton />
+          </div>
 
-        <CertificateView d={d} signature={signature} fallbackCurrency={quote.currency} />
-      </main>
-    </div>
+          <CertificateView d={d} signature={signature} fallbackCurrency={quote.currency} />
+        </main>
+      </div>
+    </I18nProvider>
   );
 }

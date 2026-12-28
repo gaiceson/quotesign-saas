@@ -1,4 +1,4 @@
-import type { Locale } from '../types';
+import type { StoredLocale } from '../types';
 
 export interface EmailVars {
   /** To the client: a quote is ready to review and sign. */
@@ -135,8 +135,8 @@ const ko: Renderers = {
   }),
 };
 
-const RENDERERS: Record<Locale, Renderers> = { en, ko };
+const RENDERERS: Record<StoredLocale, Renderers> = { en, ko };
 
-export function renderEmail<K extends EmailTemplate>(template: K, locale: Locale, vars: EmailVars[K]): RenderedEmail {
+export function renderEmail<K extends EmailTemplate>(template: K, locale: StoredLocale, vars: EmailVars[K]): RenderedEmail {
   return RENDERERS[locale][template](vars);
 }

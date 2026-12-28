@@ -27,8 +27,6 @@ export default async function EditQuotePage({ params }: { params: Promise<{ id: 
         {!isDraft && <p className="muted">{d.builder.editSentHint}</p>}
       </header>
       <QuoteBuilder
-        t={d.builder}
-        errors={d.errors}
         initial={toFormValues(quote, items)}
         quoteId={quote.id}
         isDraft={isDraft}

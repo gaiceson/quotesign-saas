@@ -3,7 +3,7 @@ import { CLIENT_LINK_PLACEHOLDER, CLIENT_LINK_RE } from '../db/schema';
 import { isPastDate, todayIso } from '../dates';
 import { getAppUrl, secretEnv } from '../env';
 import { getSecret, signQuoteToken } from '../tokens';
-import type { Locale } from '../types';
+import type { StoredLocale } from '../types';
 import { renderEmail, type EmailTemplate, type EmailVars } from './templates';
 
 type Env = Record<string, string | undefined>;
@@ -164,7 +164,7 @@ async function deliver(db: Db, row: OutboxRow, env: Env, fetchImpl: typeof fetch
  */
 export function queueEmail<K extends EmailTemplate>(
   db: Db,
-  msg: { workspaceId: string | null; to: string; template: K; locale: Locale; vars: EmailVars[K]; quote?: { id: string; recipientGen: number } },
+  msg: { workspaceId: string | null; to: string; template: K; locale: StoredLocale; vars: EmailVars[K]; quote?: { id: string; recipientGen: number } },
   env: Env = process.env,
   fetchImpl: typeof fetch = fetch,
 ): number {
@@ -195,7 +195,7 @@ export function queueEmail<K extends EmailTemplate>(
  * Rewrites the invitation of a quote that is still waiting to be delivered, so a
  * retry never sends an outdated title or total. Returns whether there was one.
  */
-export function refreshPendingEmail<K extends EmailTemplate>(db: Db, quoteId: string, template: K, locale: Locale, vars: EmailVars[K]): boolean {
+export function refreshPendingEmail<K extends EmailTemplate>(db: Db, quoteId: string, template: K, locale: StoredLocale, vars: EmailVars[K]): boolean {
   const { subject, body } = renderEmail(template, locale, vars);
   return (
     db

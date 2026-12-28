@@ -13,7 +13,7 @@ import { getSecret, parseQuoteToken, signQuoteToken, verifyQuoteToken } from '..
 import { normalizeEmail, optionalText, requireText, toLocale } from '../validate';
 import { CLIENT_LINK, queueEmail, refreshPendingEmail } from '../email/send';
 import type { EmailVars } from '../email/templates';
-import type { Actor, DisplayStatus, Locale, QuoteItemRow, QuoteRow, RevisionRow, SignatureRow, WorkspaceRow } from '../types';
+import type { Actor, DisplayStatus, StoredLocale, QuoteItemRow, QuoteRow, RevisionRow, SignatureRow, WorkspaceRow } from '../types';
 
 // ── Links ────────────────────────────────────────────────────────────
 
@@ -65,7 +65,7 @@ interface NormalizedQuote {
   client_name: string;
   client_company: string;
   client_email: string;
-  locale: Locale;
+  locale: StoredLocale;
   currency: Currency;
   tax_rate_bp: number;
   discount_type: DiscountType;

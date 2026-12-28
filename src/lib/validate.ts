@@ -1,5 +1,5 @@
 import { AppError, type ErrorCode } from './errors';
-import type { Locale } from './types';
+import type { StoredLocale } from './types';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -23,7 +23,8 @@ export function optionalText(raw: unknown, max: number): string {
   return v;
 }
 
-export function toLocale(raw: unknown): Locale {
+/** Japanese and Spanish exist only in the interface; what is stored falls back to English. */
+export function toLocale(raw: unknown): StoredLocale {
   return raw === 'ko' ? 'ko' : 'en';
 }
 

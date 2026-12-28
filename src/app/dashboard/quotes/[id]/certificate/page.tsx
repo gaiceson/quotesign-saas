@@ -23,7 +23,7 @@ export default async function QuoteCertificatePage({ params }: { params: Promise
     <div className="stack certificate">
       <div className="row between no-print">
         <Link href={`/dashboard/quotes/${detail.quote.id}`}>← {d.cert.backToQuote}</Link>
-        <PrintButton label={d.cert.print} />
+        <PrintButton />
       </div>
       <CertificateView d={d} signature={detail.signature} fallbackCurrency={detail.quote.currency} />
     </div>

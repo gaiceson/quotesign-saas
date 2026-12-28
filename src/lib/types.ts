@@ -2,7 +2,10 @@ import type { Plan } from './plans';
 import type { Currency } from './money';
 import type { DiscountType, ItemKind } from './quote-math';
 
-export type Locale = 'en' | 'ko';
+/** Interface languages. */
+export type Locale = 'en' | 'ko' | 'ja' | 'es';
+/** Languages of stored records and emails: a quote's client language and a user's notification language. */
+export type StoredLocale = 'en' | 'ko';
 export type QuoteStatus = 'draft' | 'sent' | 'viewed' | 'accepted' | 'revision_requested';
 /** What humans see: a sent/viewed quote past its valid-until date reads as expired. */
 export type DisplayStatus = QuoteStatus | 'expired';
@@ -30,7 +33,7 @@ export interface UserRow {
   name: string;
   password_hash: string;
   role: string;
-  locale: Locale;
+  locale: StoredLocale;
   created_at: number;
 }
 
@@ -42,7 +45,7 @@ export interface QuoteRow {
   client_name: string;
   client_company: string;
   client_email: string;
-  locale: Locale;
+  locale: StoredLocale;
   currency: Currency;
   tax_rate_bp: number;
   discount_type: DiscountType;

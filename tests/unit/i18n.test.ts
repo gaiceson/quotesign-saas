@@ -1,10 +1,11 @@
+import { readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { ERROR_CODES, isErrorCode } from '@/lib/errors';
 import { renderEmail, type EmailTemplate, type EmailVars } from '@/lib/email/templates';
-import { DEFAULT_LOCALE, formatBytes, formatDateTime, getDict, isLocale, safeNextPath } from '@/lib/i18n';
-import { en } from '@/lib/i18n/en';
-import { ko } from '@/lib/i18n/ko';
+import { DEFAULT_LOCALE, formatBytes, formatDateTime, getDict, isLocale, isStoredLocale, LOCALE_NAMES, LOCALES, safeNextPath, type Dict } from '@/lib/i18n';
 import { BUSINESS, getLegal, type LegalDoc } from '@/lib/i18n/legal';
+import type { Locale } from '@/lib/types';
+import { toLocale } from '@/lib/validate';
 
 /** Flattens a dictionary to `path → leaf type`, so structure can be compared across languages. */
 function shape(value: unknown, prefix = ''): Record<string, string> {
@@ -21,57 +22,86 @@ function leaves(value: unknown): string[] {
 
 const DOCS: LegalDoc[] = ['terms', 'privacy', 'refund'];
 
+const DICTS = Object.fromEntries(LOCALES.map((l) => [l, getDict(l)])) as Record<Locale, Dict>;
+const { en, ko, ja, es } = DICTS;
+const TRANSLATED = LOCALES.filter((l) => l !== 'en');
+
+/** `path → placeholders`, e.g. `billing.pendingHint → {plan}`. */
+function placeholders(value: unknown, prefix = ''): Record<string, string> {
+  if (typeof value === 'string') {
+    const found = value.match(/\{\w+\}/g);
+    return found ? { [prefix]: found.sort().join() } : {};
+  }
+  return Object.assign({}, ...Object.entries(value as object).map(([k, v]) => placeholders(v, `${prefix}.${k}`)));
+}
+
 describe('dictionaries', () => {
-  it('defaults to English', () => {
+  it('offers English (default), Korean, Japanese and Spanish', () => {
     expect(DEFAULT_LOCALE).toBe('en');
-    expect(getDict('en')).toBe(en);
-    expect(getDict('ko')).toBe(ko);
+    expect(LOCALES).toEqual(['en', 'ko', 'ja', 'es']);
+    expect(Object.keys(LOCALE_NAMES)).toEqual([...LOCALES]);
+    expect(readdirSync('locales').sort()).toEqual(LOCALES.map((l) => `${l}.json`).sort());
   });
 
-  it('Korean mirrors the English structure exactly (keys and list lengths)', () => {
-    expect(shape(ko)).toEqual(shape(en));
+  it.each(TRANSLATED)('%s has exactly the keys, list lengths and placeholders of English', (l) => {
+    const [reference, actual] = [shape(en), shape(DICTS[l])];
+    expect({ missing: Object.keys(reference).filter((k) => !(k in actual)), extra: Object.keys(actual).filter((k) => !(k in reference)) }).toEqual({ missing: [], extra: [] });
+    expect(actual).toEqual(reference);
+    expect(placeholders(DICTS[l])).toEqual(placeholders(en));
   });
 
-  it('has no empty strings in either language', () => {
-    for (const s of [...leaves(en), ...leaves(ko)]) expect(s.trim().length).toBeGreaterThan(0);
+  it.each(LOCALES)('%s has no empty strings', (l) => {
+    for (const s of leaves(DICTS[l])) expect(s.trim().length).toBeGreaterThan(0);
   });
 
-  it('translates every error code in both languages', () => {
-    for (const code of ERROR_CODES) {
-      expect(en.errors[code]).toBeTruthy();
-      expect(ko.errors[code]).toBeTruthy();
-      expect(ko.errors[code]).not.toBe(en.errors[code]);
-    }
+  it('translates every error code in every language', () => {
     expect(Object.keys(en.errors).sort()).toEqual([...ERROR_CODES].sort());
+    for (const l of TRANSLATED) for (const code of ERROR_CODES) expect(DICTS[l].errors[code], `${l} ${code}`).not.toBe(en.errors[code]);
   });
 
-  it('actually translates Korean UI text (contains Hangul)', () => {
-    const hangul = leaves(ko).filter((s) => /[가-힣]/.test(s)).length;
-    expect(hangul / leaves(ko).length).toBeGreaterThan(0.85);
+  it('actually translates the interface text', () => {
+    const share = (d: Dict, script: RegExp) => leaves(d).filter((s) => script.test(s)).length / leaves(d).length;
+    expect(share(ko, /[가-힣]/)).toBeGreaterThan(0.85);
+    expect(share(ja, /[ぁ-んァ-ヶ一-龠]/)).toBeGreaterThan(0.85);
+    expect(share(ja, /[가-힣]/)).toBe(0);
+    expect(share(es, /[가-힣ぁ-んァ-ヶ一-龠]/)).toBe(0);
+    const english = leaves(en);
+    expect(leaves(es).filter((s, i) => s !== english[i]).length / english.length).toBeGreaterThan(0.9);
   });
 
   it('labels all six quote statuses and every audit action', () => {
     expect(Object.keys(en.status).sort()).toEqual(['accepted', 'draft', 'expired', 'revision_requested', 'sent', 'viewed']);
     expect(en.status.revision_requested).toBe('Revision Requested');
-    expect(ko.status.accepted).toBe('승인 완료');
-    expect(Object.keys(ko.auditActions).sort()).toEqual(Object.keys(en.auditActions).sort());
+    expect([ko, ja, es].map((d) => d.status.accepted)).toEqual(['승인 완료', '承認済み', 'Aceptado']);
     expect(en.auditActions['quote.accepted']).toBe('Quote accepted & signed');
   });
 
   it('advertises the plan limits that the code enforces', () => {
-    expect(en.pricing.free.features.join('|')).toContain('3 active quotes');
+    for (const l of LOCALES) {
+      const p = DICTS[l].pricing;
+      expect([p.free.name, p.pro.name, p.business.name]).toEqual(['Free', 'Pro', 'Business']);
+      expect(p.free.features[0]).toMatch(/\b3(?!\d)/);
+      expect(p.pro.features[0]).toMatch(/\b50(?!\d)/);
+    }
     expect(en.pricing.pro.features.join('|')).toMatch(/50 active quotes.*Custom logo.*CSV export/);
     expect(en.pricing.business.features.join('|')).toMatch(/Unlimited quotes.*Optional add-ons.*Audit log export/);
     expect(ko.pricing.business.features.join('|')).toMatch(/무제한.*선택 옵션.*감사 로그/);
+    expect(ja.pricing.business.features.join('|')).toMatch(/無制限.*オプション.*監査ログ/);
+    expect(es.pricing.business.features.join('|')).toMatch(/ilimitados.*Extras opcionales.*auditoría/);
   });
 });
 
 describe('locale helpers', () => {
   it('validates locales and error codes', () => {
-    expect(isLocale('ko')).toBe(true);
-    expect(isLocale('jp')).toBe(false);
+    for (const l of LOCALES) expect(isLocale(l)).toBe(true);
+    for (const v of ['jp', 'EN', '', null, undefined]) expect(isLocale(v)).toBe(false);
     expect(isErrorCode('quote_expired')).toBe(true);
     expect(isErrorCode('toString')).toBe(false);
+  });
+
+  it('stores records and emails in English or Korean only', () => {
+    expect(LOCALES.map(toLocale)).toEqual(['en', 'ko', 'en', 'en']);
+    expect(LOCALES.filter(isStoredLocale)).toEqual(['en', 'ko']);
   });
 
   it.each(['/dashboard', '/q/abc.def?ok=1', '/'])('keeps same-site path %s', (p) => expect(safeNextPath(p)).toBe(p));

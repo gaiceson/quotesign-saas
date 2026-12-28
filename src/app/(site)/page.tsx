@@ -12,7 +12,7 @@ const SAMPLE: Record<'en' | 'ko', { currency: Currency; lines: number[]; addons:
 export default async function LandingPage() {
   const { d, locale } = await getI18n();
   const l = d.landing;
-  const s = SAMPLE[locale];
+  const s = SAMPLE[locale === 'ko' ? 'ko' : 'en'];
   const total = s.lines.reduce((a, b) => a + b, 0) + s.addons.reduce((a, [price, on]) => a + (on ? price : 0), 0);
   return (
     <>

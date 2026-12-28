@@ -1,4 +1,4 @@
-import type { Locale } from '../types';
+import type { StoredLocale } from '../types';
 
 /** Legally required seller information, shown on every legal page and in the footer. */
 export const BUSINESS = {
@@ -305,8 +305,8 @@ const ko: Record<LegalDoc, LegalContent> = {
   },
 };
 
-const CONTENT: Record<Locale, Record<LegalDoc, LegalContent>> = { en, ko };
+const CONTENT: Record<StoredLocale, Record<LegalDoc, LegalContent>> = { en, ko };
 
-export function getLegal(doc: LegalDoc, locale: Locale): LegalContent {
+export function getLegal(doc: LegalDoc, locale: StoredLocale): LegalContent {
   return CONTENT[locale][doc];
 }
