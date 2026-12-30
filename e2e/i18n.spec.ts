@@ -214,7 +214,7 @@ test.describe('mobile (375px)', () => {
     await signup(page);
     const link = await sendQuote(page);
     const detail = page.url().split('?')[0]!;
-    await check(page, ['/dashboard', '/dashboard/quotes', '/dashboard/quotes/new', detail, `${detail}/edit`, '/dashboard/audit', '/dashboard/billing', '/dashboard/settings']);
+    await check(page, ['/dashboard', '/dashboard/quotes', '/dashboard/quotes/new', detail, `${detail}/edit`, '/dashboard/audit', '/dashboard/billing', '/dashboard/settings', '/dashboard/guide']);
 
     const portal = await asClient(browser, link, { viewport: { width: 375, height: 740 } });
     await check(portal, [link]);

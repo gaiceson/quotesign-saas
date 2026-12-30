@@ -102,7 +102,10 @@
     "quotes": "Presupuestos",
     "audit": "Actividad",
     "billing": "Facturación",
-    "settings": "Ajustes"
+    "settings": "Ajustes",
+    "guide": "Guía de uso",
+    "contact": "Contacto",
+    "support": "Ayuda"
   },
   "footer": {
     "terms": "Términos del servicio",
@@ -610,5 +613,136 @@
     "title": "Página no encontrada",
     "body": "La página que buscas no existe o no tienes acceso a ella.",
     "home": "Ir al inicio"
+  },
+  "contact": {
+    "title": "Contacto",
+    "body": "¿Tienes preguntas o algún problema? Escríbenos por correo.",
+    "hint": "Incluye el número del presupuesto (por ejemplo, Q-0001) y lo que intentabas hacer.",
+    "copy": "Copiar dirección",
+    "copied": "Copiada",
+    "close": "Cerrar"
+  },
+  "help": {
+    "button": "Ayuda",
+    "title": "Consejos para esta página",
+    "fullGuide": "Ver la guía de uso completa",
+    "tips": {
+      "overview": [
+        "Empieza con «Nuevo presupuesto», arriba a la derecha.",
+        "«Pendientes de firma» indica los presupuestos que has enviado y aún no se han firmado.",
+        "Haz clic en un estado de «Presupuestos por estado» para ver solo esos presupuestos."
+      ],
+      "quotes": [
+        "Usa las pestañas para ver solo los borradores, los enviados o los aceptados.",
+        "«Visitas» indica cuántas veces han abierto el enlace tus clientes. Tus propias vistas previas no cuentan.",
+        "Los presupuestos aceptados y archivados no cuentan para el límite de presupuestos activos."
+      ],
+      "quoteNew": [
+        "El total se calcula solo al introducir cantidades y precios.",
+        "Deja vacío el correo del cliente si prefieres enviar tú el enlace.",
+        "«Guardar borrador» no envía nada al cliente. «Guardar y enviar» crea el enlace del cliente."
+      ],
+      "quoteEdit": [
+        "Si el presupuesto ya se ha enviado, los cambios aparecen en el mismo enlace del cliente.",
+        "Si después de enviarlo cambias el nombre, la empresa o el correo del cliente, se crea un enlace nuevo y el anterior deja de funcionar.",
+        "Los presupuestos firmados no se pueden editar. Duplícalos para crear uno nuevo."
+      ],
+      "quoteDetail": [
+        "Copia el enlace del cliente y compártelo por correo o chat.",
+        "«Ver como cliente» muestra la pantalla de tu cliente y no cuenta como visita.",
+        "Cuando esté firmado, abre «Certificado firmado» y guárdalo como PDF."
+      ],
+      "audit": [
+        "Las horas se muestran en UTC.",
+        "Las visitas y las firmas de los clientes se registran con su dirección IP.",
+        "En el plan Business puedes exportar esta lista a CSV."
+      ],
+      "billing": [
+        "Los presupuestos activos son los que no están aceptados ni archivados.",
+        "El nuevo plan se aplica en cuanto se confirma el pago.",
+        "En el portal de clientes puedes cambiar el método de pago, descargar facturas o cancelar."
+      ],
+      "settings": [
+        "Tus clientes ven el nombre del espacio de trabajo como remitente de los presupuestos.",
+        "Puedes añadir tu logotipo y color de marca en los planes Pro y Business.",
+        "El idioma de las notificaciones se aplica a los correos que recibes. Cambia el idioma de la pantalla arriba a la derecha."
+      ],
+      "guide": [
+        "¿Es tu primera vez? Sigue los cuatro pasos en orden.",
+        "Los pasos completados se marcan automáticamente.",
+        "Si no encuentras la respuesta, usa «Contacto» al final de la página."
+      ]
+    }
+  },
+  "guide": {
+    "title": "Guía de uso",
+    "subtitle": "Del primer presupuesto al PDF firmado, en pocos minutos.",
+    "glossaryTitle": "Tres términos en 10 segundos",
+    "glossary": [
+      {
+        "term": "Enlace de presupuesto y firma",
+        "body": "La URL privada que abre tu cliente para ver el presupuesto y firmarlo al momento. También se llama enlace del cliente o enlace mágico."
+      },
+      {
+        "term": "Registro de auditoría",
+        "body": "El registro de cuándo y desde qué dirección IP se vio y se firmó un presupuesto, y de sus cambios. Lo encontrarás en «Actividad»."
+      },
+      {
+        "term": "PDF definitivo",
+        "body": "El certificado que se crea al firmar un presupuesto. Guárdalo con «Imprimir / Guardar como PDF»."
+      }
+    ],
+    "checklistTitle": "Cuatro pasos hasta la firma",
+    "go": "Ir",
+    "done": "Hecho",
+    "checklist": [
+      {
+        "title": "Introduce los datos de tu empresa para el presupuesto y el certificado",
+        "body": "El nombre del espacio de trabajo aparece como remitente en ambos. En los planes Pro y Business puedes añadir tu logotipo y color de marca."
+      },
+      {
+        "title": "Añade las partidas y condiciones",
+        "body": "Introduce las partidas, los precios, los impuestos, la fecha de validez y las condiciones de pago."
+      },
+      {
+        "title": "Envía el enlace a tu cliente",
+        "body": "Al enviar el presupuesto se crea el enlace del cliente. Se envía por correo si has indicado una dirección, o puedes compartirlo tú."
+      },
+      {
+        "title": "Consigue la firma y guarda el PDF",
+        "body": "Abre el presupuesto firmado, elige «Certificado firmado» y guárdalo como PDF."
+      }
+    ],
+    "previewTitle": "Lo que ve tu cliente",
+    "previewBody": "Tu cliente abre el enlace, consulta el presupuesto y lo firma electrónicamente al momento, sin crear una cuenta.",
+    "previewPoints": [
+      "Funciona en el navegador del móvil o del ordenador",
+      "Firma dibujando o escribiendo su nombre",
+      "Puede pedir cambios en lugar de firmar"
+    ],
+    "faqTitle": "Preguntas frecuentes",
+    "contactPrompt": "¿No encuentras la respuesta?",
+    "faq": [
+      {
+        "q": "¿Mi cliente necesita una cuenta?",
+        "a": "No. Tu cliente abre el enlace, consulta el presupuesto y firma en el navegador. Cualquiera que tenga el enlace puede firmar, así que compártelo solo con tu cliente."
+      },
+      {
+        "q": "¿Puedo modificar un presupuesto ya firmado?",
+        "a": "No. Los presupuestos firmados se bloquean para conservar exactamente lo que aceptó tu cliente. Si cambian las condiciones, duplícalo, edita la copia y vuelve a pedir la firma. Antes de la firma puedes editarlo cuando quieras."
+      },
+      {
+        "q": "¿Qué guarda el registro de auditoría y durante cuánto tiempo?",
+        "a": "De cada firma guardamos la fecha y hora (UTC), la dirección IP y un hash (SHA-256) del contenido firmado. Los registros se conservan mientras el espacio de trabajo esté activo y se eliminan en un plazo de 30 días desde el cierre de la cuenta, salvo que la ley exija conservarlos más tiempo."
+      },
+      {
+        "q": "¿Tiene validez legal la firma electrónica?",
+        "a": "Muchos países reconocen la firma electrónica, pero los requisitos dependen del país y del tipo de contrato, y algunos documentos exigen otra forma. QuoteSign proporciona un registro de la aceptación y no garantiza la validez del contrato. Para contratos importantes, consulta a un profesional del derecho. Más información:"
+      },
+      {
+        "q": "¿En qué se diferencian los planes?",
+        "a": "Free incluye 3 presupuestos activos, firma electrónica y seguimiento de visitas. Pro incluye 50 presupuestos activos, tu logotipo y color de marca, y exportación de presupuestos a CSV. Business ofrece presupuestos ilimitados, extras opcionales y exportación de la actividad. Compara y cambia de plan aquí:"
+      }
+    ]
   }
 }

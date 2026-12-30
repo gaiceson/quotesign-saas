@@ -1,14 +1,11 @@
 import Link from 'next/link';
 import { PricingCards } from '@/components/PricingCards';
+import { SampleSheet } from '@/components/SampleSheet';
 import { getI18n } from '@/lib/i18n/server';
-import { formatMoney } from '@/lib/money';
-import { sampleAmounts } from '@/lib/sample-quote';
 
 export default async function LandingPage() {
   const { d, locale } = await getI18n();
   const l = d.landing;
-  const s = sampleAmounts(locale);
-  const total = s.lines.reduce((a, b) => a + b, 0) + s.addons.reduce((a, [price, on]) => a + (on ? price : 0), 0);
   return (
     <>
       <div className="wrap hero">
@@ -28,36 +25,7 @@ export default async function LandingPage() {
             {l.noCard}
           </p>
         </div>
-        <div className="sheet" aria-hidden="true">
-          <p className="sheet-title">{l.sample.title}</p>
-          <ul>
-            {l.sample.lines.map((name, i) => (
-              <li key={name}>
-                <span>{name}</span>
-                <span className="num">{formatMoney(s.lines[i] ?? 0, s.currency)}</span>
-              </li>
-            ))}
-            {l.sample.addons.map((name, i) => {
-              const [price, on] = s.addons[i] ?? [0, false];
-              return (
-                <li key={name} className={on ? 'sheet-addon on' : 'sheet-addon'}>
-                  <span>
-                    <span className="tick">{on ? '✓' : ''}</span> {name} <span className="tag">{l.sample.optional}</span>
-                  </span>
-                  <span className="num">+{formatMoney(price, s.currency)}</span>
-                </li>
-              );
-            })}
-          </ul>
-          <div className="sheet-total">
-            <span>{l.sample.total}</span>
-            <strong>{formatMoney(total, s.currency)}</strong>
-          </div>
-          <div className="sheet-sign">
-            <span className="scribble">Jordan Lee</span>
-            <span className="btn btn-sm btn-accept">{l.sample.sign}</span>
-          </div>
-        </div>
+        <SampleSheet d={d} locale={locale} />
       </div>
 
       <section className="section" id="features">

@@ -102,7 +102,10 @@
     "quotes": "Quotes",
     "audit": "Activity",
     "billing": "Billing",
-    "settings": "Settings"
+    "settings": "Settings",
+    "guide": "User guide",
+    "contact": "Contact us",
+    "support": "Support"
   },
   "footer": {
     "terms": "Terms of Service",
@@ -610,5 +613,136 @@
     "title": "Page not found",
     "body": "The page you are looking for does not exist or you do not have access to it.",
     "home": "Go home"
+  },
+  "contact": {
+    "title": "Contact us",
+    "body": "Questions or problems? Write to us by email.",
+    "hint": "Please include the quote number (for example Q-0001) and what you were trying to do.",
+    "copy": "Copy address",
+    "copied": "Copied",
+    "close": "Close"
+  },
+  "help": {
+    "button": "Help",
+    "title": "Tips for this page",
+    "fullGuide": "See the full user guide",
+    "tips": {
+      "overview": [
+        "Start with “New quote” at the top right.",
+        "“Awaiting signature” counts the quotes your clients have received but not signed yet.",
+        "Click a status under “Quotes by status” to see only those quotes."
+      ],
+      "quotes": [
+        "Use the tabs to show only drafts, sent or accepted quotes.",
+        "“Views” counts how often clients opened the link. Your own previews are not counted.",
+        "Accepted and archived quotes do not count towards your active quote limit."
+      ],
+      "quoteNew": [
+        "The total adds up by itself as you enter quantities and prices.",
+        "Leave the client email empty if you would rather send the link yourself.",
+        "“Save draft” sends nothing to your client. “Save & send” creates the client link."
+      ],
+      "quoteEdit": [
+        "Once a quote is sent, your changes appear under the same client link.",
+        "Changing the client’s name, company or email issues a new link, and the old one stops working.",
+        "Signed quotes cannot be edited. Duplicate them to make a new quote."
+      ],
+      "quoteDetail": [
+        "Copy the client link and share it by email or chat.",
+        "“Preview as client” shows your client’s screen and does not count as a view.",
+        "Once it is signed, open “Signed certificate” and save it as a PDF."
+      ],
+      "audit": [
+        "Times are shown in UTC.",
+        "Client views and signatures are recorded with their IP address.",
+        "You can export this list as CSV on the Business plan."
+      ],
+      "billing": [
+        "Active quotes are those that are neither accepted nor archived.",
+        "A new plan applies as soon as the payment is confirmed.",
+        "You can change your payment method, download invoices or cancel in the customer portal."
+      ],
+      "settings": [
+        "Clients see your workspace name as the sender of your quotes.",
+        "You can add your logo and brand colour on Pro and Business.",
+        "The notification language applies to emails you receive. Change the screen language at the top right."
+      ],
+      "guide": [
+        "New here? Follow the four steps in order.",
+        "Completed steps are ticked automatically.",
+        "If you cannot find an answer, use “Contact us” at the bottom."
+      ]
+    }
+  },
+  "guide": {
+    "title": "User guide",
+    "subtitle": "From your first quote to the signed PDF, in a few minutes.",
+    "glossaryTitle": "Three terms in 10 seconds",
+    "glossary": [
+      {
+        "term": "Quote & signing link",
+        "body": "The private URL your client opens to read the quote and sign it right away. Also called the client link or magic link."
+      },
+      {
+        "term": "Audit log",
+        "body": "The record of when a quote was viewed and signed, from which IP address, and what changed. You find it under “Activity”."
+      },
+      {
+        "term": "Final PDF",
+        "body": "The certificate created when a quote is signed. Save it with “Print / Save as PDF”."
+      }
+    ],
+    "checklistTitle": "Four steps to a signed quote",
+    "go": "Go",
+    "done": "Done",
+    "checklist": [
+      {
+        "title": "Enter your company details for the quote and certificate",
+        "body": "Your workspace name appears as the sender on both. You can add a logo and brand colour on Pro and Business."
+      },
+      {
+        "title": "Add items and terms",
+        "body": "Enter items, prices, tax, a valid-until date and your payment terms."
+      },
+      {
+        "title": "Send the link to your client",
+        "body": "Sending a quote creates the client link. It is emailed if you entered an address, or you can share it yourself."
+      },
+      {
+        "title": "Get the signature and keep the PDF",
+        "body": "Open the signed quote, choose “Signed certificate” and save it as a PDF."
+      }
+    ],
+    "previewTitle": "What your client sees",
+    "previewBody": "Your client opens the link, reads the quote and signs it electronically right away, without creating an account.",
+    "previewPoints": [
+      "Works in the browser on a phone or computer",
+      "Signs by drawing or typing",
+      "Can ask for changes instead of signing"
+    ],
+    "faqTitle": "Frequently asked questions",
+    "contactPrompt": "Still have a question?",
+    "faq": [
+      {
+        "q": "Does my client need an account?",
+        "a": "No. Your client opens the link, reads the quote and signs in the browser. Anyone with the link can sign, so share it only with your client."
+      },
+      {
+        "q": "Can I change a quote after it is signed?",
+        "a": "No. A signed quote is locked so that it stays exactly as your client accepted it. If the terms change, duplicate it, edit the copy and have it signed again. Until it is signed, you can edit it at any time."
+      },
+      {
+        "q": "What does the audit log record, and for how long?",
+        "a": "For each signature we store the time (UTC), the IP address and a hash (SHA-256) of the signed content. Records are kept while your workspace is active and deleted within 30 days of closing your account, unless the law requires us to keep them longer."
+      },
+      {
+        "q": "Is the electronic signature legally valid?",
+        "a": "Electronic signatures are recognised in many countries, but the rules depend on the country and the type of contract, and some documents need another form. QuoteSign provides a record of the acceptance and does not guarantee that a contract is enforceable. For important contracts, ask a legal professional. See also:"
+      },
+      {
+        "q": "How do the plans differ?",
+        "a": "Free includes 3 active quotes, e-signatures and view tracking. Pro includes 50 active quotes, your logo and brand colour, and CSV export of quotes. Business has unlimited quotes, optional add-ons and export of the activity log. Compare and change plans here:"
+      }
+    ]
   }
 }

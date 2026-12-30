@@ -157,6 +157,12 @@ export function countActiveQuotes(db: Db, workspaceId: string): number {
   return (db.prepare(`SELECT COUNT(*) AS n FROM quotes WHERE workspace_id = ? AND archived_at IS NULL AND status <> 'accepted'`).get(workspaceId) as { n: number }).n;
 }
 
+/** Which steps the workspace has ever completed; archived quotes count too. */
+export function quoteProgress(db: Db, workspaceId: string): { created: boolean; sent: boolean; signed: boolean } {
+  const row = db.prepare(`SELECT COUNT(*) AS created, COUNT(sent_at) AS sent, COUNT(accepted_at) AS signed FROM quotes WHERE workspace_id = ?`).get(workspaceId) as Record<'created' | 'sent' | 'signed', number>;
+  return { created: row.created > 0, sent: row.sent > 0, signed: row.signed > 0 };
+}
+
 export function getQuote(db: Db, workspaceId: string, quoteId: string): QuoteRow | null {
   return (db.prepare('SELECT * FROM quotes WHERE id = ? AND workspace_id = ?').get(quoteId, workspaceId) as QuoteRow | undefined) ?? null;
 }

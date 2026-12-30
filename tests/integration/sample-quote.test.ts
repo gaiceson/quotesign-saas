@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { listEntityAudit } from '@/lib/audit';
 import type { Db } from '@/lib/db';
 import { getDict, LOCALES } from '@/lib/i18n';
-import { archiveQuote, countActiveQuotes, createQuote, createSampleQuote, getQuoteDetail, quotePath, resolveQuote } from '@/lib/services/quotes';
+import { archiveQuote, countActiveQuotes, createQuote, createSampleQuote, getQuoteDetail, quotePath, quoteProgress, resolveQuote } from '@/lib/services/quotes';
 import { accept, count, makeTenant, NOW, outbox, quoteInput, testDb } from '../helpers';
 
 let db: Db;
@@ -57,5 +57,22 @@ describe('sample quote', () => {
     archiveQuote(db, t.workspace.id, t.actor, id, NOW);
     expect(countActiveQuotes(db, t.workspace.id)).toBe(0);
     expect(createSampleQuote(db, t.workspace, t.actor, 'en', NOW).created).toBe(true);
+  });
+});
+
+describe('progress of the guide', () => {
+  it('follows the first quote until it is signed, per workspace, and survives archiving', async () => {
+    const [t, other] = [await makeTenant(db), await makeTenant(db)];
+    const progress = () => quoteProgress(db, t.workspace.id);
+    expect(progress()).toEqual({ created: false, sent: false, signed: false });
+    createQuote(db, t.workspace, t.actor, quoteInput(), { now: NOW });
+    expect(progress()).toEqual({ created: true, sent: false, signed: false });
+    const quoteId = createQuote(db, t.workspace, t.actor, quoteInput(), { send: true, now: NOW });
+    expect(progress()).toEqual({ created: true, sent: true, signed: false });
+    const detail = getQuoteDetail(db, t.workspace.id, quoteId)!;
+    accept(db, { ...t, quoteId, detail, token: quotePath(db, detail.quote).slice('/q/'.length) });
+    archiveQuote(db, t.workspace.id, t.actor, quoteId, NOW);
+    expect(progress()).toEqual({ created: true, sent: true, signed: true });
+    expect(quoteProgress(db, other.workspace.id)).toEqual({ created: false, sent: false, signed: false });
   });
 });

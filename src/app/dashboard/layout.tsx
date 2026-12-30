@@ -2,6 +2,8 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import type { ReactNode } from 'react';
 import { logoutAction } from '@/app/actions';
+import { ContactButton } from '@/components/ContactButton';
+import { HelpButton } from '@/components/HelpButton';
 import { I18nProvider } from '@/components/I18nProvider';
 import { LangSelect } from '@/components/LangSelect';
 import { LegalLinks, Logo } from '@/components/SiteChrome';
@@ -44,6 +46,13 @@ export default async function DashboardLayout({ children }: { children: ReactNod
               </Link>
             ))}
           </nav>
+          <nav className="support" aria-label={n.support} data-testid="support-nav">
+            <Link href="/dashboard/guide">{n.guide}</Link>
+            <ContactButton />
+            <div className="side-legal">
+              <LegalLinks d={d} />
+            </div>
+          </nav>
           <div className="bottom">
             <span className="small muted" style={{ overflowWrap: 'anywhere' }}>
               {user.email}
@@ -55,6 +64,7 @@ export default async function DashboardLayout({ children }: { children: ReactNod
         </aside>
         <div className="main">
           <div className="topbar no-print">
+            <HelpButton />
             <LangSelect />
           </div>
           <main id="main">{children}</main>
